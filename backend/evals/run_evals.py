@@ -160,7 +160,7 @@ async def main(args) -> None:
     runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
     if langfuse is not None:
         upload_golden(langfuse, items)
-    label = args.run_name or datetime.now().strftime("%H%M%S")
+    label = args.run_name or datetime.now(UTC).strftime("%H%M%S")
     print(f"{len(items)} items × {args.runs} runs · model {settings.chat_model} · judge {settings.judge_model} · "
           f"knowledge {'Pinecone' if use_pinecone else 'off'} · Langfuse {'on' if langfuse else 'off'}")
     started, runs = time.monotonic(), []
