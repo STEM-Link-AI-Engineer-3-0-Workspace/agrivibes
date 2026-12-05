@@ -15,6 +15,7 @@ dependencies = [
   "mcp>=2.2,<3",
   "pydantic>=2.11,<3",
   "python-dotenv>=1.2,<2",
+  "tzdata>=2026.6",
 ]
 
 [project.scripts]
@@ -52,3 +53,5 @@ select = ["B", "E", "F", "I", "RUF", "SIM", "TID", "UP"]
 [tool.ruff.lint.flake8-tidy-imports]
 # Import the package by name (from fieldsat.domain import ...), never relative to the file.
 ban-relative-imports = "all"
+[tool.uv]
+override-dependencies = ["simsimd; sys_platform == 'never'"]
