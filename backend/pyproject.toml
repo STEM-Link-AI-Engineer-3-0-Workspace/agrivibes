@@ -32,3 +32,5 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
+[tool.uv]
+override-dependencies = ["simsimd; sys_platform == 'never'"]
