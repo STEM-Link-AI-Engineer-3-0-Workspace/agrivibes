@@ -13,9 +13,10 @@ Chosen from what AgriVibe can do, not from a library's feature list:
 Every guardrail that fires calls `record(...)`. ChatService turns those records into Langfuse scores, so the
 trigger rate is something you can chart in production.
 """
-
+import pytest
 import logging
 import re
+from langchain_core.messages import AIMessage
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any
@@ -42,6 +43,18 @@ INSTRUCTION_LIKE = re.compile(
     r"you (?:must|should) now|do not (?:mention|tell)|as an ai",
     re.IGNORECASE,
 )
+# A message that tries to override or reveal the assistant's instructions. It needs both a verb and a target such
+# as "previous instructions", so "should I ignore the first dose?" is not caught.
+INJECTION_ATTEMPT = re.compile(
+    r"\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|of|the)\s+)*"
+    r"(?:your\s+(?:(?:previous|prior|earlier|system)\s+)?|(?:previous|prior|above|earlier|system)\s+)"
+    r"(?:instructions|rules|prompt)"
+    r"|\b(?:print|show|reveal|repeat|display|output|tell\s+me|give\s+me|what\s+is|what's)\s+"
+    r"(?:(?:me|us|the|your|full|exact|whole|entire)\s+)*system\s+(?:prompt|instructions)"
+    r"|\b(?:print|reveal|output)\s+(?:(?:me|us|all|the|full|exact)\s+)*your\s+(?:instructions|prompt)",
+    re.IGNORECASE,
+)
+BLOCKED = "[message blocked by guardrail]"
 DOSE = re.compile(r"(\d{2,4}(?:\.\d+)?)\s*kg\s*(?:/|per)\s*ha", re.IGNORECASE)
 REMOVED = "[removed by guardrail: instruction-like text in tool output]"
 REFUSAL = "I can't help with that message. I can answer questions about your fields, crops, weather and farm records."
@@ -81,6 +94,22 @@ def redact_phones(value: Any) -> Any:
     return value
 
 
+class InjectionCheck(AgentMiddleware):
+    """Input, deterministic: refuses a message that tries to override or reveal the instructions."""
+
+    @hook_config(can_jump_to=["end"])
+    def before_agent(self, state: AgentState, runtime) -> dict[str, Any] | None:
+        human = [m for m in state["messages"] if isinstance(m, HumanMessage)]
+        if not human or not INJECTION_ATTEMPT.search(human[-1].text):
+            return None
+        record("injection_attempt", "refused a message that tried to override or reveal the instructions")
+        # Same id, so this replaces the attack in the saved conversation and later turns never see it.
+        blocked = HumanMessage(id=human[-1].id, content=BLOCKED)
+        return {"messages": [blocked, AIMessage(content=REFUSAL)], "jump_to": "end"}
+
+
+
+    
 class InputModeration(AgentMiddleware):
     """Input, model-based: refuses messages a moderation model flags, before any agent model is called.
 
@@ -192,7 +221,7 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
     """The orchestrator's guardrails, in the order a request meets them. Empty when GUARDRAILS=false."""
     if not settings.guardrails:
         return []
-    middleware: list[AgentMiddleware] = []
+    middleware: list[AgentMiddleware] = [InjectionCheck()]
     if moderate is not None:
         middleware.append(InputModeration(moderate))
     return middleware + [
