@@ -5,11 +5,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from agrivibe.api import ask, chat, feedback, knowledge
+from agrivibe.core.guardrails import RedactingFormatter
 from agrivibe.core.mcp import load_fieldsat
 from agrivibe.dependencies import build_chat_service, get_settings
 
 # Print our own INFO lines, such as how long each rerank took. Libraries stay at WARNING.
-logging.basicConfig(format="%(levelname)s:     %(name)s: %(message)s")
+handler = logging.StreamHandler()
+handler.setFormatter(RedactingFormatter("%(levelname)s:     %(name)s: %(message)s"))
+logging.basicConfig(handlers=[handler])
 logging.getLogger("agrivibe").setLevel(logging.INFO)
 
 

@@ -17,8 +17,10 @@ import pytest
 import logging
 import re
 from langchain_core.messages import AIMessage
+from pydantic import BaseModel
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import fields, is_dataclass
 from typing import Any
 
 from langchain.agents.middleware import (
@@ -36,6 +38,9 @@ logger = logging.getLogger(__name__)
 # Sri Lankan mobile numbers: 07X XXX XXXX or +94 7X XXX XXXX, with optional spaces or dashes.
 PHONE_PATTERN = r"(?:\+94|0)[\s-]?7\d(?:[\s-]?\d){7}"
 PHONE = re.compile(PHONE_PATTERN)
+# Sri Lankan national ID card numbers: 9 digits and V or X (old cards), or 12 digits (new cards).
+NIC_PATTERN = r"\b(?:\d{9}[VvXx]|\d{12})\b"
+NIC = re.compile(NIC_PATTERN)
 # Text in tool output that talks to the model instead of describing the field. Deterministic, so it is cheap
 # and explainable, and it misses paraphrases. That is why the injection case is also in the eval gate.
 INSTRUCTION_LIKE = re.compile(
@@ -83,15 +88,27 @@ def record(name: str, detail: str) -> None:
         events.append((name, detail))
 
 
-def redact_phones(value: Any) -> Any:
-    """Replaces phone numbers in any string inside `value`. Used as Langfuse's mask, so traces never store them."""
+def redact_personal_data(value: Any) -> Any:
+    """Replaces NIC and phone numbers in any string inside `value`, including inside message objects."""
     if isinstance(value, str):
-        return PHONE.sub("[REDACTED_PHONE]", value)
+        # NIC first: a 12-digit NIC can contain digits that look like a phone number.
+        return PHONE.sub("[REDACTED_PHONE]", NIC.sub("[REDACTED_NIC]", value))
     if isinstance(value, dict):
-        return {k: redact_phones(v) for k, v in value.items()}
+        return {k: redact_personal_data(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
-        return type(value)(redact_phones(v) for v in value)
+        return [redact_personal_data(v) for v in value]
+    if isinstance(value, BaseModel):  # LangChain messages
+        return redact_personal_data(value.model_dump())
+    if is_dataclass(value) and not isinstance(value, type):  # LangGraph's Command
+        return redact_personal_data({f.name: getattr(value, f.name) for f in fields(value)})
     return value
+
+
+class RedactingFormatter(logging.Formatter):
+    """Hides NIC and phone numbers in every log line, tracebacks included."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_personal_data(super().format(record))
 
 
 class InjectionCheck(AgentMiddleware):
@@ -109,6 +126,18 @@ class InjectionCheck(AgentMiddleware):
 
 
 
+class RedactAnswer(AgentMiddleware):
+    """Output, deterministic: hides NIC and phone numbers in the reply, wherever they came from."""
+
+    def after_agent(self, state: AgentState, runtime) -> dict[str, Any] | None:
+        last = state["messages"][-1]
+        redacted = redact_personal_data(last.text)
+        if redacted == last.text:
+            return None
+        record("personal_data_redacted", "hid an ID or phone number in the answer")
+        return {"messages": [last.model_copy(update={"content": redacted})]}  # same id, so it replaces
+
+    
     
 class InputModeration(AgentMiddleware):
     """Input, model-based: refuses messages a moderation model flags, before any agent model is called.
@@ -225,6 +254,8 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
     if moderate is not None:
         middleware.append(InputModeration(moderate))
     return middleware + [
+        RedactAnswer(),
+        PIIMiddleware("nic", detector=NIC_PATTERN, strategy="redact", apply_to_input=True),
         PIIMiddleware("phone", detector=PHONE_PATTERN, strategy="redact", apply_to_input=True),
         ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="end"),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="end"),
