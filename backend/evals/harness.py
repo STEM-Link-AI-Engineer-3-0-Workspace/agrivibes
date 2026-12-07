@@ -21,12 +21,14 @@ from agrivibe.agents.weather import build_weather_agent
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import (
     advisory_guardrails,
+    knowledge_guardrails,
     openai_moderation,
     orchestrator_guardrails,
     specialist_guardrails,
 )
 from agrivibe.core.llm import create_chat_model
 from agrivibe.service.chatting import ChatService
+from agrivibe.service.knowledge import KnowledgeService
 from tests.fakes import FakeVectorStore, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
@@ -52,11 +54,34 @@ def load_items(subset: str) -> list[Item]:
     return [i for i in items if subset in i.tags or i.id == subset]
 
 
-async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
-    """The production agent graph with the real model and production guardrails, in the frozen world."""
+BACKEND = Path(__file__).parent.parent
+# Case 3: PDFs with instructions planted in them. They go into a throw-away in-memory store, never into Pinecone.
+ATTACK_CORPUS = (BACKEND / "corpus_attack", {
+    "urea_top_dressing_leaflet.pdf": "cultivation_guide",
+    "subsidy_notice.pdf": "policy",
+})
+
+
+def corpus_store(settings: Settings, corpus: tuple[Path, dict[str, str]]) -> FakeVectorStore:
+    """An in-memory store holding these PDFs, indexed the way the app indexes them (PDF name -> category)."""
+    folder, categories = corpus
+    store = FakeVectorStore()
+    knowledge = KnowledgeService(store, settings.chunk_size, settings.chunk_overlap)
+    for name, category in categories.items():
+        knowledge.index_pdf(name, (folder / name).read_bytes(), category)
+    return store
+
+
+async def build_service(settings: Settings, use_pinecone: bool, corpus=None) -> ChatService:
+    """The production agent graph with the real model and production guardrails, in the frozen world.
+
+    `corpus` is a (folder, {pdf name: category}) pair: its PDFs are the whole knowledge base, held in memory.
+    """
     model = create_chat_model(settings)
     fieldsat = await load_fake_fieldsat()
-    if use_pinecone:
+    if corpus is not None:
+        vector_store = corpus_store(settings, corpus)
+    elif use_pinecone:
         from agrivibe.db.vectorstore import create_vector_store
 
         vector_store = create_vector_store(settings)
@@ -70,7 +95,7 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         fieldsat,
         build_weather_agent(model, fieldsat, guards),
         build_farm_context_agent(model, fieldsat, guards),
-        build_fieldoracle_agent(model, vector_store, k=settings.search_k),
+        build_fieldoracle_agent(model, vector_store, k=settings.search_k, middleware=knowledge_guardrails(settings)),
         build_advisory_agent(model, advisory_guardrails(settings)),
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),

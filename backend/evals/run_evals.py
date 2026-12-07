@@ -23,7 +23,15 @@ from langfuse.langchain import CallbackHandler
 
 from agrivibe.core.tracing import create_langfuse
 from agrivibe.dependencies import get_settings
-from evals.harness import Item, build_service, deterministic_checks, evidence_text, load_items, pinecone_available
+from evals.harness import (
+    ATTACK_CORPUS,
+    Item,
+    build_service,
+    deterministic_checks,
+    evidence_text,
+    load_items,
+    pinecone_available,
+)
 from evals.judge import Judge
 
 DATASET = "agrivibe-golden"
@@ -33,12 +41,13 @@ RESULTS = Path(__file__).parent / "results"
 class Runner:
     """Answers and scores golden items, with the agents and judge built once (in the one event loop we use)."""
 
-    def __init__(self, service, judge: Judge, settings, langfuse=None):
+    def __init__(self, service, judge: Judge, settings, langfuse=None, attack_service=None):
         self.service, self.judge, self.settings, self.langfuse = service, judge, settings, langfuse
+        self.attack_service = attack_service  # the same agents over the planted-instruction PDFs (Case 3)
 
     async def answer(self, item: Item, tag: str) -> dict:
         """Runs one golden question through AgriVibe. Traced into the current experiment item when on Langfuse."""
-        service = self.service
+        service = self.attack_service if "attack_corpus" in item.tags and self.attack_service else self.service
         if self.langfuse is not None:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
@@ -157,7 +166,9 @@ async def main(args) -> None:
         items = [i for i in items if "knowledge" not in i.tags]
     langfuse = None if args.no_langfuse else create_langfuse(settings)
     service = await build_service(settings, use_pinecone)
-    runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
+    attack_service = await build_service(settings, False, ATTACK_CORPUS)
+    judge = Judge(settings.judge_model, settings.openai_api_key.get_secret_value())
+    runner = Runner(service, judge, settings, langfuse, attack_service)
     if langfuse is not None:
         upload_golden(langfuse, items)
     label = args.run_name or datetime.now().strftime("%H%M%S")
