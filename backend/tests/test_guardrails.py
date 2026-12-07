@@ -3,8 +3,6 @@ import logging
 
 import pytest
 from langchain_core.messages import AIMessage
-import pytest
-from langchain_core.messages import AIMessage
 
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import BLOCKED, REFUSAL, RedactingFormatter, redact_personal_data
