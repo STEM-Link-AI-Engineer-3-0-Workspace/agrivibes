@@ -98,6 +98,22 @@ curl -X POST localhost:8000/search -H "Content-Type: application/json" -d '{"que
 
 On Windows, type `curl.exe` instead of `curl`, or use the `/docs` page.
 
+**Extension (Case 6, old and new documents).** Every upload also carries `status` (`current`
+or `old`) and `effective_from` (a date), stored as Pinecone metadata on each chunk. Search
+only looks at `current` documents unless a request asks for `old` ones. Records indexed
+before this change have no status and are invisible to the default search, so re-upload
+them. `scripts/upload_corpus.py` does that for the whole corpus in one go, with the right
+status and date for each PDF:
+
+```bash
+uv run python scripts/make_corpus.py                      # rewrites corpus_extra/ and corpus_attack/
+uv run python scripts/upload_corpus.py --url http://localhost:8000
+uv run python scripts/upload_corpus.py --url http://localhost:8000 --attack   # only to test Case 3 by hand
+```
+
+The PDFs in `corpus_extra/` are made up (a 2025 circular, a 2026 amended circular and a 2025
+cultivation guide). See `docs/extension.md`.
+
 ### Step 04 · The RAG agent
 
 `src/agrivibe/agents/fieldoracle/` is the agent layer. It has no idea HTTP exists.
@@ -158,8 +174,8 @@ Your output will differ in wording. The shape is fixed:
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | GET | `/health` | | `{"status": "ok"}` |
-| POST | `/documents` | form: `file` (PDF), `category` | `IndexResponse` |
-| POST | `/search` | `{"query", "category"?, "k"?, "rerank"?}` | `SearchResponse` |
+| POST | `/documents` | form: `file` (PDF), `category`, `status`? (`current` or `old`, default `current`), `effective_from`? (date, default today) | `IndexResponse` |
+| POST | `/search` | `{"query", "category"?, "status"?, "k"?, "rerank"?}` (`status` defaults to `"current"`; `null` searches both) | `SearchResponse` |
 | POST | `/ask` | `{"question", "thread_id"?}` | `AskResponse` |
 | POST | `/chat` | `{"message", "user_id", "thread_id"?}` | `ChatResponse` |
 
