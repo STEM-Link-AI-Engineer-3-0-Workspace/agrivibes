@@ -4,7 +4,7 @@ Everything here is Markdown, never HTML. gr.Chatbot sanitises any HTML inside a 
 (sanitize_html=True, its default), so text from the backend can be shown as it is.
 """
 
-from api.models import Turn
+from api.models import Source, Turn
 from contracts.evidence import FINDING_OF, FINDING_TITLES, STEPS, cite, evidence, status
 
 
@@ -38,6 +38,20 @@ def trace(turn: Turn, n: int) -> list[dict]:
     return steps
 
 
+def version(source: Source) -> str:
+    """Which document and which version a passage is from: ID, current or old, and its date."""
+    parts = []
+    if source.doc_id:
+        parts.append(f"document `{source.doc_id}`")
+    if source.status == "old":
+        parts.append("**old, no longer in force**")
+    elif source.status:
+        parts.append(source.status)
+    if source.effective_from:
+        parts.append(f"effective {source.effective_from}")
+    return f" · {', '.join(parts)}" if parts else ""
+
+
 def source_list(turn: Turn) -> list[dict]:
     """The document passages the answer cites, as one closed thought after it."""
     if not turn.sources:
@@ -47,7 +61,7 @@ def source_list(turn: Turn) -> list[dict]:
         score = f" · relevance {source.rerank_score:.2f}" if source.rerank_score is not None else ""
         text = " ".join(source.text.split())  # one line, so it stays inside its quote
         quote = text if len(text) <= 220 else text[:220].rsplit(" ", 1)[0] + "…"
-        lines.append(f"{number}. **{source.source}**, page {source.page}{score}\n\n   > {quote}")
+        lines.append(f"{number}. **{source.source}**, page {source.page}{version(source)}{score}\n\n   > {quote}")
     title = f"Used {len(turn.sources)} source{'s' if len(turn.sources) != 1 else ''}"
     return [thought(title, "\n\n".join(lines), status="done")]
 

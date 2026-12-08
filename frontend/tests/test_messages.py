@@ -58,6 +58,17 @@ def test_sources_list_the_passages_with_their_page_score_and_a_quote():
     assert sources["content"] == "1. **CG-06.pdf**, page 3 · relevance 0.99\n\n   > Avoid spraying before rain."
 
 
+def test_sources_name_the_document_its_status_and_its_date():
+    old = Source(id="a-1", source="circular.pdf", page=1, text="Rs. 25,000 per hectare.",
+                 doc_id="circular-2025-ab12cd", status="old", effective_from="2025-10-01")
+    current = Source(id="b-1", source="circular_2026.pdf", page=2, text="Rs. 20,000 per hectare.",
+                     doc_id="circular-2026-ef34ab", status="current", effective_from="2026-11-01")
+
+    assert messages.version(old) == " · document `circular-2025-ab12cd`, **old, no longer in force**, effective 2025-10-01"
+    assert messages.version(current) == " · document `circular-2026-ef34ab`, current, effective 2026-11-01"
+    assert messages.version(TURN.sources[0]) == ""  # a backend without versions still reads as before
+
+
 def test_pending_and_failed_questions_are_shown_after_the_conversation():
     pending = messages.chat_messages([TURN], pending="And tomorrow?")
     assert pending[-2] == {"role": "user", "content": "And tomorrow?"}

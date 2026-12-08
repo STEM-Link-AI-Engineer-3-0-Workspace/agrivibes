@@ -22,6 +22,9 @@ class Source(BaseModel):
     page: int
     text: str
     rerank_score: float | None = None
+    doc_id: str | None = None  # which upload the passage is from (Case 6)
+    status: str | None = None  # "current" or "old"
+    effective_from: str | None = None  # ISO date the document took effect, "" if unknown
 
 
 class Finding(BaseModel):
