@@ -1,11 +1,13 @@
 """Every guardrail gets a deterministic test (Lesson 3). A guardrail nobody tests is a guess."""
+import io
 import logging
 
 import pytest
 from langchain_core.messages import AIMessage
+from uvicorn.logging import AccessFormatter, DefaultFormatter
 
 from agrivibe.config import Settings
-from agrivibe.core.guardrails import BLOCKED, REFUSAL, RedactingFormatter, redact_personal_data
+from agrivibe.core.guardrails import BLOCKED, REFUSAL, RedactingFormatter, redact_personal_data, redact_server_logs
 from tests.test_chat import calls, chat, use_orchestrator
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
@@ -211,3 +213,34 @@ def test_log_lines_and_tracebacks_are_redacted():
 
     assert "0771234567" not in line
     assert "912345678V" not in line
+
+def test_the_web_servers_own_log_lines_are_redacted():
+    """Uvicorn's loggers have their own handlers. A request line and a crash traceback must be cleaned too."""
+    loggers = [logging.getLogger("uvicorn"), logging.getLogger("uvicorn.access")]
+    before = [(log.handlers, log.propagate, log.level) for log in loggers]
+    streams = [io.StringIO(), io.StringIO()]
+    formats = [DefaultFormatter("%(levelprefix)s %(message)s", use_colors=False),
+               AccessFormatter('%(levelprefix)s "%(request_line)s" %(status_code)s', use_colors=False)]
+    try:
+        for log, stream, formatter in zip(loggers, streams, formats, strict=True):
+            handler = logging.StreamHandler(stream)
+            handler.setFormatter(formatter)
+            log.handlers, log.propagate = [handler], False
+            log.setLevel(logging.INFO)
+        redact_server_logs()
+
+        try:
+            raise ValueError("no record for 912345678V")
+        except ValueError:
+            logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
+        logging.getLogger("uvicorn.access").info(
+            '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET", "/threads?q=0771234567", "1.1", 200
+        )
+    finally:
+        for log, (handlers, propagate, level) in zip(loggers, before, strict=True):
+            log.handlers, log.propagate = handlers, propagate
+            log.setLevel(level)
+
+    crash, request = (stream.getvalue() for stream in streams)
+    assert "no record for [REDACTED_NIC]" in crash and "912345678V" not in crash
+    assert "GET /threads?q=[REDACTED_PHONE] HTTP/1.1" in request and "0771234567" not in request

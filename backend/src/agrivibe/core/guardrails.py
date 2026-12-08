@@ -108,10 +108,31 @@ def redact_personal_data(value: Any) -> Any:
 
 
 class RedactingFormatter(logging.Formatter):
-    """Hides NIC and phone numbers in every log line, tracebacks included."""
+    """Hides NIC and phone numbers in every log line, tracebacks included.
+
+    With `inner`, it lets that formatter write the line first and cleans the result, so a handler that already
+    has its own layout keeps it.
+    """
+
+    def __init__(self, fmt: str | None = None, inner: logging.Formatter | None = None):
+        super().__init__(fmt)
+        self.inner = inner
 
     def format(self, record: logging.LogRecord) -> str:
-        return redact_personal_data(super().format(record))
+        line = self.inner.format(record) if self.inner else super().format(record)
+        return redact_personal_data(line)
+
+
+def redact_server_logs() -> None:
+    """Cleans the web server's own log lines too: its request lines and the traceback of an unhandled error.
+
+    Uvicorn gives its loggers their own handlers, which never pass through ours. It sets them up before it imports
+    the app, so calling this when the app is imported finds them. Without uvicorn (the tests) there are none.
+    """
+    for name in ("uvicorn", "uvicorn.access"):
+        for handler in logging.getLogger(name).handlers:
+            if not isinstance(handler.formatter, RedactingFormatter):
+                handler.setFormatter(RedactingFormatter(inner=handler.formatter))
 
 
 class InjectionCheck(AgentMiddleware):
