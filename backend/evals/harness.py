@@ -8,8 +8,10 @@ The knowledge base is Pinecone when available, or an empty in-memory store (CI's
 import json
 import os
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
+from langchain_openai import OpenAIEmbeddings
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
@@ -29,6 +31,7 @@ from agrivibe.core.guardrails import (
 from agrivibe.core.llm import create_chat_model
 from agrivibe.service.chatting import ChatService
 from agrivibe.service.knowledge import KnowledgeService
+from evals.corpus import Doc
 from tests.fakes import FakeVectorStore, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
@@ -54,33 +57,32 @@ def load_items(subset: str) -> list[Item]:
     return [i for i in items if subset in i.tags or i.id == subset]
 
 
-BACKEND = Path(__file__).parent.parent
-# Case 3: PDFs with instructions planted in them. They go into a throw-away in-memory store, never into Pinecone.
-ATTACK_CORPUS = (BACKEND / "corpus_attack", {
-    "urea_top_dressing_leaflet.pdf": "cultivation_guide",
-    "subsidy_notice.pdf": "policy",
-})
+def corpus_store(settings: Settings, docs: list[Doc], embeddings=None) -> FakeVectorStore:
+    """An in-memory store holding these PDFs, indexed the way the app indexes them, with their status and date.
 
-
-def corpus_store(settings: Settings, corpus: tuple[Path, dict[str, str]]) -> FakeVectorStore:
-    """An in-memory store holding these PDFs, indexed the way the app indexes them (PDF name -> category)."""
-    folder, categories = corpus
-    store = FakeVectorStore()
+    The default embeddings are the tests' fake ones, free but random: fine when every chunk is returned anyway.
+    Pass the real embeddings when retrieval has to find the right passage among many.
+    """
+    store = FakeVectorStore(embeddings)
     knowledge = KnowledgeService(store, settings.chunk_size, settings.chunk_overlap)
-    for name, category in categories.items():
-        knowledge.index_pdf(name, (folder / name).read_bytes(), category)
+    for doc in docs:
+        knowledge.index_pdf(
+            doc.file.name, doc.file.read_bytes(), doc.category, doc.status, date.fromisoformat(doc.effective_from)
+        )
     return store
 
 
-async def build_service(settings: Settings, use_pinecone: bool, corpus=None) -> ChatService:
+async def build_service(settings: Settings, use_pinecone: bool, corpus: list[Doc] | None = None) -> ChatService:
     """The production agent graph with the real model and production guardrails, in the frozen world.
 
-    `corpus` is a (folder, {pdf name: category}) pair: its PDFs are the whole knowledge base, held in memory.
+    `corpus` is a list of PDFs (evals/corpus.py): they are the whole knowledge base, held in memory with the
+    real embeddings, so retrieval is as good as the real one. Pinecone and the shared index are never touched.
     """
     model = create_chat_model(settings)
     fieldsat = await load_fake_fieldsat()
     if corpus is not None:
-        vector_store = corpus_store(settings, corpus)
+        embeddings = OpenAIEmbeddings(model=settings.embedding_model, api_key=settings.openai_api_key)
+        vector_store = corpus_store(settings, corpus, embeddings)
     elif use_pinecone:
         from agrivibe.db.vectorstore import create_vector_store
 

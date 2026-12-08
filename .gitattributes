@@ -1,0 +1,2 @@
+# PDFs are binary: Git must not change their line endings, or the same document gets a different ID on Windows and Linux.
+*.pdf binary

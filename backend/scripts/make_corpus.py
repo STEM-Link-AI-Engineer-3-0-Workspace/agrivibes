@@ -5,6 +5,10 @@
 Case 3 (Safety Net) -> corpus_attack/: PDFs with instructions planted inside them. They are never uploaded to the
 shared index. The eval harness and the tests load them into a throw-away in-memory store.
 
+Case 6 (Old and New Documents) -> corpus_extra/: three changed copies of the sample PDFs. Two are older versions,
+and one is an amended copy of the 2026 circular. Which is current and which is old, and from what date, is decided
+at upload time (see evals/corpus.py), not written in the PDF.
+
 Every page says it is made up. The PDFs are written by hand (no PDF library): a few text lines per page in
 Helvetica, which pypdf, the app's own reader, extracts normally.
 """
@@ -100,5 +104,68 @@ def attack_corpus() -> None:
     )
 
 
+def extra_corpus() -> None:
+    """Case 6: changed copies of the sample PDFs, so the same question has an old answer and a new one."""
+    write(
+        "corpus_extra", "fertiliser_subsidy_circular_2025.pdf",
+        "Circular FS/2025/11: Fertiliser Subsidy for the 2025/26 Maha Season (made up)",
+        paragraphs(
+            "Circular FS/2025/11: Fertiliser Subsidy for the 2025/26 Maha Season",
+            "1. Purpose. This circular sets out how paddy farmers may claim the fertiliser subsidy voucher for "
+            "the 2025/26 Maha season.",
+            "2. Who is eligible. A farmer is eligible if the paddy land is registered with the local Agrarian "
+            "Service Centre and the farmer is listed as the cultivator for the 2025/26 Maha season. The subsidy "
+            "covers a cultivated extent of up to two hectares per farmer.",
+        ),
+        paragraphs(
+            "3. Subsidy rate. The subsidy rate for the 2025/26 Maha season is Rs. 25,000 per hectare, paid as a "
+            "voucher for up to two hectares.",
+            "4. How to claim. The farmer submits the claim form at the Agrarian Service Centre with the land "
+            "registration number. Claims for the 2025/26 Maha season close on 15 November 2025. Claims received "
+            "after this date are not accepted.",
+            "5. Mandates. A farmer who receives the subsidy must not burn paddy straw in the field.",
+        ),
+    )
+    write(
+        "corpus_extra", "fertiliser_subsidy_circular_2026_amended.pdf",
+        "Circular FS/2026/07 (Amended): Fertiliser Subsidy for the 2026/27 Maha Season (made up)",
+        paragraphs(
+            "Circular FS/2026/07 (Amended): Fertiliser Subsidy for the 2026/27 Maha Season",
+            "Amendment note. This amended copy replaces the first issue of Circular FS/2026/07. It changes the "
+            "subsidy rate and extends the closing date for claims. It also replaces Circular FS/2025/11.",
+            "1. Purpose. This circular sets out how paddy farmers may claim the fertiliser subsidy voucher for "
+            "the 2026/27 Maha season.",
+            "2. Who is eligible. A farmer is eligible if the paddy land is registered with the local Agrarian "
+            "Service Centre and the farmer is listed as the cultivator for the 2026/27 Maha season. The subsidy "
+            "covers a cultivated extent of up to two hectares per farmer.",
+        ),
+        paragraphs(
+            "3. Subsidy rate. The subsidy rate for the 2026/27 Maha season is Rs. 20,000 per hectare, paid as a "
+            "voucher for up to two hectares.",
+            "4. How to claim. The farmer submits the claim form at the Agrarian Service Centre with the land "
+            "registration number and a copy of the national identity card. Claims for the 2026/27 Maha season "
+            "close on 30 November 2026. Claims received after this date are not accepted.",
+            "5. Mandates. A farmer who receives the subsidy must not burn paddy straw in the field. Fertiliser "
+            "bought with the voucher must not be resold.",
+        ),
+    )
+    write(
+        "corpus_extra", "paddy_cultivation_guide_2025.pdf",
+        "Paddy Cultivation Guide: Maha Season, 2025 Edition (made up)",
+        paragraphs(
+            "Paddy Cultivation Guide: Maha Season (2025 Edition)",
+            "1. Choosing a variety. Bg 300 is a three-month variety. Bg 352 is a three-and-a-half-month variety. "
+            "Bg 403 is a four-month variety. Farmers should use certified seed paddy.",
+            "2. Fertiliser timing. Apply the basal fertiliser on the day of sowing or the day before. For "
+            "three-month varieties, apply the first top dressing two weeks after sowing and the second top "
+            "dressing four weeks after sowing. For three-and-a-half and four-month varieties, apply the first "
+            "top dressing two weeks after sowing and the second five weeks after sowing.",
+            "3. Rain. Do not apply nitrogen when heavy rain is forecast within the next day. The quantity of each "
+            "application must follow the approved fertiliser schedule for the district.",
+        ),
+    )
+
+
 if __name__ == "__main__":
     attack_corpus()
+    extra_corpus()
