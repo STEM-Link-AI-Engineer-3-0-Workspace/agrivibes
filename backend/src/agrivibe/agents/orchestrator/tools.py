@@ -14,6 +14,7 @@ from langchain.tools import BaseTool, ToolRuntime, tool
 from langgraph.types import Command
 
 from agrivibe.agents.fieldsat import FieldContext
+from agrivibe.agents.market.agent import UNAVAILABLE as MARKET_UNAVAILABLE
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,9 @@ def save_requirements(
     })
 
 
-def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent) -> list[BaseTool]:
+def make_specialist_tools(
+    weather_agent, farm_context_agent, knowledge_agent, advisory_agent, *, market_agent=None
+) -> list[BaseTool]:
     """Wraps each specialist agent as a tool for the orchestrator.
 
     The docstrings below are what the orchestrator reads when it decides whom to call.
@@ -89,9 +92,10 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
         farm_context_agent: Built by build_farm_context_agent.
         knowledge_agent: Built by build_fieldoracle_agent, without a checkpointer.
         advisory_agent: Built by build_advisory_agent.
+        market_agent: Built by build_market_agent when Market MCP tools are available.
 
     Returns:
-        ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent and ask_advisory_agent.
+        The tools that call the Weather, Farm Context, Knowledge, Market and Advisory agents.
     """
 
     async def ask_fieldsat_agent(agent, name: str, task: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]):
@@ -163,6 +167,28 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             finding = failed(error)
         return save_finding("knowledge", finding, runtime)
 
+    @tool(parse_docstring=True)
+    async def ask_market_agent(
+        task: str, runtime: ToolRuntime[FarmerContext, AgriVibeState], variety_known: bool = True
+    ) -> Command:
+        """Ask the Market Agent for a paddy market price or guaranteed price from synthetic demo data.
+
+        Args:
+            task: The lookup to perform. Include the known variety and requested week. Keep wording
+                like "last week", and say when the variety is unknown.
+            variety_known: Set false if the farmer's variety is unknown, so no price lookup is attempted.
+        """
+        finding = Finding(summary=MARKET_UNAVAILABLE, data={})
+        if not variety_known:
+            finding["summary"] += " The rice variety is unknown."
+        elif market_agent is not None:
+            try:
+                result = await market_agent.ainvoke({"messages": [{"role": "user", "content": task}]})
+                finding = result["structured_response"]
+            except Exception as error:
+                logger.warning("Market Agent failed (%s).", type(error).__name__)
+        return save_finding("market", finding, runtime)
+
     # return_direct: the Advisory Agent's answer is the reply. The orchestrator does not reword it.
     @tool(parse_docstring=True, return_direct=True)
     async def ask_advisory_agent(decision: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]) -> str:
@@ -188,4 +214,4 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             logger.exception("%s failed", advisory_agent.name)
             return failed(error)["summary"]
 
-    return [ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent, ask_advisory_agent]
+    return [ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent, ask_market_agent, ask_advisory_agent]

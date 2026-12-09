@@ -1,4 +1,4 @@
-"""The FieldSat MCP server's tools, loaded as LangChain tools, and its instructions for using them.
+"""Discover FieldSat and Market MCP tools as LangChain tools.
 
 FieldSat (built in Level 6 Lesson 3) runs as its own process. This app never imports
 its code: it asks the server which tools it has, over MCP, when the app starts.
@@ -9,6 +9,8 @@ never describe the tools: each tool's description and argument schema come from 
 and the server's instructions are added to the prompt of every agent that uses FieldSat.
 """
 
+import asyncio
+import logging
 import warnings
 from dataclasses import dataclass
 from typing import cast
@@ -21,6 +23,9 @@ with warnings.catch_warnings():
     from langchain.mcp import MCPAdapter
 
 START_FIELDSAT = "uv run fieldsat --demo --transport http --port 8001"
+MARKET_DISCOVERY_TIMEOUT_S = 5
+MARKET_TOOL_NAMES = ("get_market_price", "get_guaranteed_price")
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -69,6 +74,36 @@ async def load_fieldsat(url: str | FastMCP) -> FieldSat:
             f"Could not reach the FieldSat MCP server at {url}. "
             f"Start it from your Level 6 Lesson 3 repo with: {START_FIELDSAT}"
         ) from error
+
+
+async def load_market_tools(url: str | FastMCP | None) -> list[BaseTool]:
+    """Return both required Market tools, or an empty list if discovery is unavailable."""
+    if not url:
+        return []
+
+    try:
+        async with asyncio.timeout(MARKET_DISCOVERY_TIMEOUT_S):
+            async with MCPAdapter(url) as adapter:
+                tools = await adapter.list_tools()
+    except TimeoutError:
+        logger.warning(
+            "Market MCP discovery timed out after %s seconds; continuing without market tools.",
+            MARKET_DISCOVERY_TIMEOUT_S,
+        )
+        return []
+    except Exception as error:
+        logger.warning(
+            "Market MCP discovery failed (%s); continuing without market tools.", type(error).__name__
+        )
+        return []
+
+    try:
+        return pick_tools(tools, *MARKET_TOOL_NAMES)
+    except KeyError:
+        available = {tool.name for tool in tools}
+        missing = [name for name in MARKET_TOOL_NAMES if name not in available]
+        logger.warning("Market MCP is missing required tools: %s; continuing without market tools.", ", ".join(missing))
+        return []
 
 
 def pick_tools(tools: list[BaseTool], *names: str) -> list[BaseTool]:

@@ -6,11 +6,16 @@ services:
     env_file: .env
     restart: unless-stopped
 
+  market-mcp:
+    build: ./market-mcp
+    restart: unless-stopped
+
   backend:
     build: ./backend
     env_file: .env
     environment:
       FIELDSAT_URL: http://fieldsat:8001/mcp
+      MARKET_MCP_URL: http://market-mcp:8002/mcp
       LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-production}
     depends_on:
       fieldsat:

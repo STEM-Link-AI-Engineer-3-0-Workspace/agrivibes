@@ -13,6 +13,7 @@ dependencies = [
     "pydantic-settings>=2.15.0",
     "pypdf>=6.19.0",
     "langfuse>=5.0.4",
+    "tzdata>=2025.2",
 ]
 
 [build-system]

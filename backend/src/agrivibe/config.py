@@ -36,6 +36,7 @@ class Settings(BaseSettings):
 
     # The FieldSat MCP server from Level 6 Lesson 3. Port 8001, because this app uses 8000.
     fieldsat_url: str = "http://127.0.0.1:8001/mcp"
+    market_mcp_url: str | None = None
 
     cors_origins: list[str] = ["http://localhost:3000"]
 

@@ -1,0 +1,13 @@
+variety,week_start,market_price,guaranteed_price,currency,unit,is_synthetic
+Nadu,2026-11-02,118,110,LKR,kg,true
+Nadu,2026-11-09,120,110,LKR,kg,true
+Nadu,2026-11-16,119,110,LKR,kg,true
+Nadu,2026-11-23,122,110,LKR,kg,true
+Nadu,2026-11-30,124,110,LKR,kg,true
+Nadu,2026-12-07,123,110,LKR,kg,true
+Samba,2026-11-02,130,120,LKR,kg,true
+Samba,2026-11-09,132,120,LKR,kg,true
+Samba,2026-11-16,131,120,LKR,kg,true
+Samba,2026-11-23,134,120,LKR,kg,true
+Samba,2026-11-30,136,120,LKR,kg,true
+Samba,2026-12-07,135,120,LKR,kg,true
