@@ -57,6 +57,14 @@ class ChatResponse(BaseModel):
         default_factory=list,
         description="Guardrails that fired on this turn, and tool_error when a tool failed (Lesson 3).",
     )
+    missing: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The specialists that failed or timed out for this message (weather, farm_context, knowledge, advisory), "
+            "sorted by name. Empty when every specialist that was asked did its work. The answer says which "
+            "information was unavailable."
+    ),
+)
 
 
 class FeedbackRequest(BaseModel):

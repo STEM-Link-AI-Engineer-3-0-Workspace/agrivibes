@@ -10,6 +10,7 @@ import json
 import logging
 import asyncio
 
+from backend.src.agrivibe.core.guardrails import record
 from langchain.messages import ToolMessage
 from langchain.tools import BaseTool, ToolRuntime, tool
 from langgraph.types import Command
@@ -226,6 +227,7 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             findings = Finding(summary="I could not put a recommendation together in time. Please try again later.", data={})
         except Exception as error:
             logger.exception("%s failed", advisory_agent.name)
+            record("specialist_failed", "advisory")
             return failed(error)["summary"]
 
     return [ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent, ask_advisory_agent]
