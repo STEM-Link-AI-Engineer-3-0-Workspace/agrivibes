@@ -8,3 +8,5 @@ __pycache__/
 .DS_Store
 backend/evals/results/*
 !backend/evals/results/.gitkeep
+
+.idea/
