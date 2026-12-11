@@ -19,6 +19,7 @@ def build_orchestrator(
     checkpointer: Checkpointer = None,
     store: BaseStore | None = None,
     guardrails=(),
+    timeout_s: float | None = None,
 ):
     """Builds the orchestrator: the one agent the farmer talks to.
 
@@ -44,7 +45,7 @@ def build_orchestrator(
     tools = [
         *pick_tools(fieldsat.tools, "list_fields"),
         save_requirements,
-        *make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent),
+        *make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent, timeout_s),
     ]
     return create_agent(
         model,

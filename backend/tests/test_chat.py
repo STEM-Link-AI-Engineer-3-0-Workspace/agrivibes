@@ -27,7 +27,7 @@ def calls(*tool_calls):
     )
 
 
-def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
+def use_orchestrator(vector_store, settings=None, moderate=None, timeout_s=None, **replies):
     """Builds the real agents, each with a scripted model, and puts them behind POST /chat.
 
     Pass `settings` to add the guardrails those settings ask for (Lesson 3), and `moderate`
@@ -49,6 +49,7 @@ def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
         build_advisory_agent(models["advisory"], advisory_guardrails(settings) if settings else []),
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
+        timeout_s=timeout_s,
         guardrails=orchestrator_guardrails(settings, moderate) if settings else [],
     )
     service = ChatService(agent)
