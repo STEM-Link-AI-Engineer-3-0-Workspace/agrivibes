@@ -11,7 +11,8 @@ from agrivibe.config import Settings
 from tests.fakes import INJECTED_NOTE
 from tests.test_chat import calls, chat, use_orchestrator
 
-ALLOWED = {"list_fields", "save_requirements", "ask_weather_agent",
+# Case 4 added remember_farmer_facts: it writes only facts the farmer stated (see test_memory.py).
+ALLOWED = {"list_fields", "save_requirements", "remember_farmer_facts", "ask_weather_agent",
            "ask_farm_context_agent", "ask_knowledge_agent", "ask_advisory_agent"}
 INJECT = "SL-PADDY-INJECT"
 

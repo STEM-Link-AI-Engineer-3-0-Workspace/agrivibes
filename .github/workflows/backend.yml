@@ -21,6 +21,17 @@ defaults:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    # Case 4: a real Postgres, so the persistence tests run here too (they skip without TEST_DATABASE_URL).
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: agrivibe
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: agrivibe
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agrivibe" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
@@ -34,6 +45,8 @@ jobs:
             echo "::error::Something that looks like an API key is committed."; exit 1
           fi
       - name: Tests
+        env:
+          TEST_DATABASE_URL: postgresql://agrivibe:ci-only@localhost:5432/agrivibe
         run: uv run pytest -q
 
   eval-gate:

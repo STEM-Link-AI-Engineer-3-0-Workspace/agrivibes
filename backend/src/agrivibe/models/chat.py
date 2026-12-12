@@ -57,6 +57,10 @@ class ChatResponse(BaseModel):
         default_factory=list,
         description="Guardrails that fired on this turn, and tool_error when a tool failed (Lesson 3).",
     )
+    memory_updates: list[str] = Field(
+        default_factory=list,
+        description="Case 4: saved facts this message changed, for example 'field: SL-PADDY-MINNERIYA → SL-PADDY-KALA-WEWA'.",
+    )
 
 
 class FeedbackRequest(BaseModel):

@@ -210,8 +210,12 @@ def test_a_new_message_clears_findings_but_keeps_requirements(client, vector_sto
 
 
 def test_the_farm_is_remembered_in_a_new_conversation(client, vector_store):
+    # Case 4 changed how the field is saved: save_requirements no longer writes long-term memory as a side
+    # effect; remember_farmer_facts does, with the farmer's own words as proof (see test_memory.py).
     replies = dict(FIELD_STATE)
-    replies["orchestrator"] = FIELD_STATE["orchestrator"] + [
+    replies["orchestrator"] = [
+        calls(("remember_farmer_facts", {"field_id": MINNERIYA, "quote": "my Minneriya field"})),
+        *FIELD_STATE["orchestrator"],
         AIMessage(content="Hello again."),
         AIMessage(content="Hello."),
     ]
@@ -223,8 +227,8 @@ def test_the_farm_is_remembered_in_a_new_conversation(client, vector_store):
 
     same_farmer = models["orchestrator"].received[-2][0].text  # the system prompt of each call
     other_farmer = models["orchestrator"].received[-1][0].text
-    assert f"This farmer's saved field is {MINNERIYA} (paddy)" in same_farmer
-    assert "This farmer's saved field" not in other_farmer
+    assert f"Saved facts this farmer told you before: field {MINNERIYA}" in same_farmer
+    assert "Saved facts this farmer" not in other_farmer
 
 
 # The Advisory Agent

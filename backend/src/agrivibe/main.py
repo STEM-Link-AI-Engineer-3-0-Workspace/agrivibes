@@ -4,8 +4,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from agrivibe.api import ask, chat, feedback, knowledge
+from agrivibe.api import ask, chat, feedback, knowledge, memory
 from agrivibe.core.mcp import load_fieldsat
+from agrivibe.db.persistence import open_memory
 from agrivibe.dependencies import build_chat_service, get_settings
 
 # Print our own INFO lines, such as how long each rerank took. Libraries stay at WARNING.
@@ -19,13 +20,16 @@ async def lifespan(app: FastAPI):
 
     Asking an MCP server for its tools is async, so it happens here rather than in an
     lru_cache function in dependencies.py. Like the API keys, FieldSat is required:
-    the app refuses to start if the server cannot be reached.
+    the app refuses to start if the server cannot be reached. So is Postgres, when DATABASE_URL is set.
     """
     settings = get_settings()
     fieldsat = await load_fieldsat(settings.fieldsat_url)
     print("FieldSat tools:", ", ".join(tool.name for tool in fieldsat.tools))
-    app.state.chat_service = build_chat_service(settings, fieldsat)
-    yield
+    database_url = settings.database_url.get_secret_value() if settings.database_url else None
+    async with open_memory(database_url) as (store, checkpointer):
+        print("Memory:", "Postgres" if database_url else "in process (lost on restart)")
+        app.state.chat_service = build_chat_service(settings, fieldsat, store, checkpointer)
+        yield
 
 
 app = FastAPI(
@@ -46,6 +50,7 @@ app.include_router(knowledge.router)
 app.include_router(ask.router)
 app.include_router(chat.router)
 app.include_router(feedback.router)
+app.include_router(memory.router)
 
 
 @app.get("/health", tags=["system"])

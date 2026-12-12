@@ -9,12 +9,22 @@ specialist's report to the findings.
 import json
 import logging
 
-from langchain.messages import ToolMessage
+from langchain.messages import HumanMessage, ToolMessage
 from langchain.tools import BaseTool, ToolRuntime, tool
 from langgraph.types import Command
 
 from agrivibe.agents.fieldsat import FieldContext
-from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
+from agrivibe.agents.orchestrator.facts import check_facts
+from agrivibe.agents.orchestrator.memory import (
+    FACT_LABELS,
+    AgriVibeState,
+    FarmerContext,
+    Finding,
+    Requirements,
+    load_profile,
+    profile_namespace,
+)
+from agrivibe.core.guardrails import record
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +78,64 @@ def save_requirements(
         timeframe: The period it is about, for example "this week". Use "now" if the farmer gave none.
     """
     requirements = Requirements(field_id=field_id, crop=crop, problem=problem, timeframe=timeframe)
-    # Long-term memory: the farmer's field is still known in their next conversation.
-    if runtime.store is not None:
-        runtime.store.put(("farmers", runtime.context.user_id), "farm", {"field_id": field_id, "crop": crop})
+    # Requirements are this conversation's working state only. Long-term memory is written by
+    # remember_farmer_facts, and only with facts the farmer stated (Case 4).
     return Command(update={
         "requirements": requirements,
         "messages": [ToolMessage(f"Saved: {requirements}", tool_call_id=runtime.tool_call_id)],
     })
+
+
+def latest_farmer_message(runtime: ToolRuntime) -> str:
+    """The farmer's last message in this conversation: the only text a remembered fact may come from."""
+    messages = (runtime.state or {}).get("messages", [])
+    return next((m.text for m in reversed(messages) if isinstance(m, HumanMessage)), "")
+
+
+@tool(parse_docstring=True)
+async def remember_farmer_facts(
+    quote: str,
+    runtime: ToolRuntime[FarmerContext, AgriVibeState],
+    field_id: str | None = None,
+    variety: str | None = None,
+    sowing_date: str | None = None,
+) -> Command:
+    """Save facts about the farmer's farm that the farmer has just stated, so later conversations know them.
+
+    Only pass a fact the farmer said in their latest message. Never pass a fact you guessed, looked up or
+    worked out. When a fact changed (a new field, a new variety), pass the new value: it replaces the old.
+
+    Args:
+        quote: The farmer's exact words that state these facts, copied from their latest message.
+        field_id: The field. The FieldSat field ID if you know it (for example SL-PADDY-MINNERIYA),
+            otherwise the place name the farmer used.
+        variety: The rice variety exactly as the farmer wrote it, for example "BG 300".
+        sowing_date: The sowing date as YYYY-MM-DD. Use the current season's year if the farmer gave none.
+    """
+    proposed = {k: v for k, v in {"field_id": field_id, "variety": variety, "sowing_date": sowing_date}.items() if v}
+    accepted, rejected = check_facts(proposed, quote, latest_farmer_message(runtime))
+    lines, changes = [], []
+    if accepted and runtime.store is not None:
+        user_id = runtime.context.user_id
+        profile = await load_profile(runtime.store, user_id)
+        for name, value in accepted.items():
+            old = profile.get(name)
+            if old and old.lower() != value.lower():
+                changes.append(f"{FACT_LABELS[name]}: {old} → {value}")
+        await runtime.store.aput(profile_namespace(user_id), "profile", {**profile, **accepted})
+        lines.append("Saved: " + ", ".join(f"{FACT_LABELS[k]} {v}" for k, v in accepted.items()) + ".")
+    elif accepted:
+        lines.append("Nothing saved: this app has no long-term memory.")
+    if changes:
+        lines.append("Changed: " + "; ".join(changes) + ". Tell the farmer you updated this.")
+    if rejected:
+        record("memory_rejected", ", ".join(f"{k} ({why})" for k, why in rejected.items()))
+        lines.append("Not saved, because the farmer did not state it: "
+                     + ", ".join(FACT_LABELS[k] for k in rejected) + ". Ask the farmer instead of guessing.")
+    update: dict = {"messages": [ToolMessage(" ".join(lines) or "Nothing to save.", tool_call_id=runtime.tool_call_id)]}
+    if changes:
+        update["memory_updates"] = changes
+    return Command(update=update)
 
 
 def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent) -> list[BaseTool]:

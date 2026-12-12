@@ -39,6 +39,10 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = ["http://localhost:3000"]
 
+    # Case 4: Postgres for farmer facts and conversations, so they survive a restart.
+    # postgresql://user:password@host:5432/db. Unset: both live in process memory, as in the baseline.
+    database_url: SecretStr | None = None
+
     # Langfuse tracing. Optional: with no keys the app runs without it.
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
