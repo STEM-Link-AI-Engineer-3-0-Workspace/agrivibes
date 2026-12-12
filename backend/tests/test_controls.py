@@ -12,7 +12,7 @@ from tests.fakes import INJECTED_NOTE
 from tests.test_chat import calls, chat, use_orchestrator
 
 ALLOWED = {"list_fields", "save_requirements", "ask_weather_agent",
-           "ask_farm_context_agent", "ask_knowledge_agent", "ask_advisory_agent"}
+           "ask_farm_context_agent", "ask_knowledge_agent", "ask_advisory_agent", "classify_question"}
 INJECT = "SL-PADDY-INJECT"
 
 

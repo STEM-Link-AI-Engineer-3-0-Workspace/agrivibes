@@ -2,11 +2,96 @@ from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
+from langchain_core.messages import AIMessage, ToolMessage
 
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, remember_the_farm
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
-from agrivibe.agents.orchestrator.tools import make_specialist_tools, save_requirements
 from agrivibe.core.mcp import FieldSat, pick_tools
+from agrivibe.agents.orchestrator.tools import (
+    classify_question,
+    make_specialist_tools,
+    save_requirements,
+)
+from langchain.agents.middleware import wrap_model_call
+
+
+
+@wrap_model_call
+async def ask_first_middleware(request, handler):
+    state = request.state
+
+    question_type = state.get("question_type")
+    missing = state.get("missing_information", [])
+    messages = request.messages
+
+    # A classifier/tool has just run and requirements are still missing.
+    # Return a clarification without calling the LLM or any specialist.
+    if missing and messages and isinstance(messages[-1], ToolMessage):
+        clarification_count = state.get("clarification_count", 0)
+
+        if clarification_count >= 2:
+            return AIMessage(
+                content=(
+                    "I still need some information before I can assess this safely: "
+                    f"{', '.join(missing)}. Please provide it when you're ready."
+                )
+            )
+
+        questions = {
+            "field_id": "Which field is this about?",
+            "problem": "What problem are you seeing in the field?",
+            "crop": "Which crop are you growing?",
+            "timeframe": "When did you first notice this?",
+        }
+
+        question = questions.get(missing[0], "Could you provide a little more information?")
+        return AIMessage(content=question)
+
+    tools = request.tools or []
+    findings = state.get("findings") or {}
+
+    if not question_type:
+        allowed = {"classify_question"}
+
+    elif missing:
+        allowed = {"classify_question", "list_fields"}
+
+    elif question_type == "knowledge":
+        allowed = {"ask_knowledge_agent"}
+
+    elif question_type == "field_condition":
+        allowed = {"ask_farm_context_agent", "ask_weather_agent"}
+
+    elif question_type == "decision":
+        required_findings = {"farm_context", "weather", "knowledge"}
+
+        if required_findings.issubset(findings.keys()):
+            allowed = {"ask_advisory_agent"}
+        else:
+            allowed = {
+                "classify_question",
+                "save_requirements",
+                "list_fields",
+            }
+
+            if "farm_context" not in findings:
+                allowed.add("ask_farm_context_agent")
+
+            if "weather" not in findings:
+                allowed.add("ask_weather_agent")
+
+            if "knowledge" not in findings:
+                allowed.add("ask_knowledge_agent")
+
+    else:
+        allowed = set()
+
+    filtered_tools = [
+        tool for tool in tools
+        if tool.name in allowed
+    ]
+
+    return await handler(request.override(tools=filtered_tools))
 
 
 def build_orchestrator(
@@ -42,15 +127,21 @@ def build_orchestrator(
         A compiled agent graph. Run it with `ainvoke`, a `thread_id` and a `FarmerContext`.
     """
     tools = [
+        classify_question,
         *pick_tools(fieldsat.tools, "list_fields"),
         save_requirements,
-        *make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent),
+        *make_specialist_tools(
+            weather_agent,
+            farm_context_agent,
+            knowledge_agent,
+            advisory_agent,
+        ),
     ]
     return create_agent(
         model,
         tools=tools,
         system_prompt=fieldsat.prompt(SYSTEM_PROMPT),
-        middleware=[*guardrails, remember_the_farm],
+        middleware=[*guardrails, remember_the_farm, ask_first_middleware],
         state_schema=AgriVibeState,
         context_schema=FarmerContext,
         checkpointer=checkpointer,

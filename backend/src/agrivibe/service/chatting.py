@@ -76,6 +76,11 @@ class ChatService:
             user_id=user_id,
             thread_id=thread_id,
             answer=result["messages"][-1].text,
+            status=(
+                "needs_clarification"
+                if result.get("missing_information")
+                else "answered"
+            ),
             tools_called=tools_called(current_turn(result["messages"])),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},

@@ -8,27 +8,50 @@ specialist's report to the findings.
 
 import json
 import logging
+from typing import Literal
 
 from langchain.messages import ToolMessage
 from langchain.tools import BaseTool, ToolRuntime, tool
 from langgraph.types import Command
 
 from agrivibe.agents.fieldsat import FieldContext
-from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
+from agrivibe.agents.orchestrator.memory import (
+    AgriVibeState,
+    FarmerContext,
+    Finding,
+    Requirements,
+    get_missing_information,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def brief(task: str, requirements: Requirements | None) -> str:
-    """Puts the saved requirements above the task, so every specialist works on the same field."""
+    """Adds available requirements to the specialist's task."""
+
     if not requirements:
         return task
-    return (
-        f"Field: {requirements['field_id']} ({requirements['crop']})\n"
-        f"Farmer's problem: {requirements['problem']}\n"
-        f"Time frame: {requirements['timeframe']}\n\n"
-        f"{task}"
-    )
+
+    details = []
+
+    field_id = requirements.get("field_id")
+    crop = requirements.get("crop")
+
+    if field_id:
+        field = f"Field: {field_id}"
+        if crop:
+            field += f" ({crop})"
+        details.append(field)
+    elif crop:
+        details.append(f"Crop: {crop}")
+
+    if problem := requirements.get("problem"):
+        details.append(f"Farmer's problem: {problem}")
+
+    if timeframe := requirements.get("timeframe"):
+        details.append(f"Time frame: {timeframe}")
+
+    return "\n".join(details) + f"\n\n{task}" if details else task
 
 
 def as_text(finding: Finding) -> str:
@@ -57,24 +80,120 @@ def save_finding(name: str, finding: Finding, runtime: ToolRuntime) -> Command:
 
 @tool(parse_docstring=True)
 def save_requirements(
-    field_id: str, crop: str, problem: str, timeframe: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]
+    runtime: ToolRuntime[FarmerContext, AgriVibeState],
+    field_id: str | None = None,
+    crop: str | None = None,
+    problem: str | None = None,
+    timeframe: str | None = None,
 ) -> Command:
-    """Save what the farmer needs. Call it once you know the field, before you ask a specialist about it.
+    """Save or update the farmer's requirements.
 
     Args:
-        field_id: The field's ID, exactly as FieldSat gives it, for example SL-PADDY-MINNERIYA.
-        crop: The crop on the field, for example paddy.
-        problem: The farmer's question or problem, in a few words.
-        timeframe: The period it is about, for example "this week". Use "now" if the farmer gave none.
+        field_id: Field ID provided by the farmer.
+        crop: Crop grown in the field.
+        problem: Farmer's question or problem.
+        timeframe: Relevant period, such as this week.
     """
-    requirements = Requirements(field_id=field_id, crop=crop, problem=problem, timeframe=timeframe)
-    # Long-term memory: the farmer's field is still known in their next conversation.
-    if runtime.store is not None:
-        runtime.store.put(("farmers", runtime.context.user_id), "farm", {"field_id": field_id, "crop": crop})
+
+    current = runtime.state.get("requirements") or {}
+
+    requirements = {
+        key: value
+        for key, value in {
+            "field_id": field_id or current.get("field_id"),
+            "crop": crop or current.get("crop"),
+            "problem": problem or current.get("problem"),
+            "timeframe": timeframe or current.get("timeframe"),
+        }.items()
+        if value is not None
+    }
+
+    if runtime.store is not None and requirements.get("field_id") and requirements.get("crop"):
+        runtime.store.put(
+            ("farmers", runtime.context.user_id),
+            "farm",
+            {
+                "field_id": requirements["field_id"],
+                "crop": requirements["crop"],
+            },
+        )
+
     return Command(update={
         "requirements": requirements,
-        "messages": [ToolMessage(f"Saved: {requirements}", tool_call_id=runtime.tool_call_id)],
+        "messages": [
+            ToolMessage(
+                f"Saved: {requirements}",
+                tool_call_id=runtime.tool_call_id,
+            )
+        ],
     })
+
+
+
+@tool(parse_docstring=True)
+def classify_question(
+    question_type: Literal["knowledge", "field_condition", "decision"],
+    runtime: ToolRuntime[FarmerContext, AgriVibeState],
+    field_id: str | None = None,
+    crop: str | None = None,
+    problem: str | None = None,
+    timeframe: str | None = None,
+) -> Command:
+    """Classify the question and capture explicitly provided requirements.
+
+    Args:
+        question_type: The question category.
+        field_id: Field ID or field name explicitly provided by the farmer.
+        crop: Crop explicitly provided by the farmer.
+        problem: Farming problem explicitly provided by the farmer.
+        timeframe: Relevant period explicitly provided by the farmer.
+    """
+    requirements = runtime.state.get("requirements") or {}
+
+    # Load previously saved farm information.
+    if runtime.store is not None:
+        saved = runtime.store.get(
+            ("farmers", runtime.context.user_id),
+            "farm",
+        )
+        if saved is not None:
+            requirements = {
+                **saved.value,
+                **requirements,
+            }
+
+    # Merge information explicitly supplied in this question.
+    requirements = {
+        key: value
+        for key, value in {
+            "field_id": field_id or requirements.get("field_id"),
+            "crop": crop or requirements.get("crop"),
+            "problem": problem or requirements.get("problem"),
+            "timeframe": timeframe or requirements.get("timeframe"),
+        }.items()
+        if value is not None
+    }
+
+    missing = get_missing_information(question_type, requirements)
+
+    return Command(
+        update={
+            "requirements": requirements,
+            "question_type": question_type,
+            "missing_information": missing,
+            "clarification_count": (
+                runtime.state.get("clarification_count", 0) + 1
+                if missing
+                else 0
+            ),
+            "messages": [
+                ToolMessage(
+                    f"Question classified as {question_type}. Missing: {missing}",
+                    tool_call_id=runtime.tool_call_id,
+                )
+            ],
+        }
+    )
 
 
 def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent) -> list[BaseTool]:

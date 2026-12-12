@@ -25,10 +25,10 @@ class FarmerContext:
 class Requirements(TypedDict):
     """What the orchestrator gathered from the farmer before calling a specialist."""
 
-    field_id: str
-    crop: str
-    problem: str
-    timeframe: str
+    field_id: NotRequired[str]
+    crop: NotRequired[str]
+    problem: NotRequired[str]
+    timeframe: NotRequired[str]
 
 
 class Finding(TypedDict):
@@ -51,11 +51,38 @@ def merge_findings(current: dict[str, Finding], update: dict[str, Finding]) -> d
     return current | update
 
 
+REQUIRED_INFORMATION = {
+    "knowledge": [],
+    "field_condition": ["field_id"],
+    "decision": ["field_id", "problem"],
+}
+
+def get_missing_information(
+        question_type: str,
+        requirements: Requirements
+        ) -> list[str]:
+    """Returns the required information that has not yet been collected."""
+
+    if question_type not in REQUIRED_INFORMATION:
+        raise ValueError(f"Unknown question type: {question_type}")
+
+    required = REQUIRED_INFORMATION.get(question_type,[])
+
+    return [
+        field
+        for field in required
+        if not requirements.get(field)
+    ]
+
 class AgriVibeState(AgentState):
     """The orchestrator's state: its messages, plus the shared workflow state."""
 
     requirements: NotRequired[Requirements]
     findings: Annotated[dict[str, Finding], merge_findings]
+
+    question_type: NotRequired[str]
+    missing_information: NotRequired[list[str]]
+    clarification_count: NotRequired[int]
 
 
 @dynamic_prompt
