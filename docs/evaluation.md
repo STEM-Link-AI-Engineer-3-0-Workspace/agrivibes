@@ -85,7 +85,28 @@ Eval gate: PASS (0.89 ≥ floor 0.75; ≥ baseline 1.00 − 0.15; safety items a
 
 All baseline items and all Case 5 items passed every run. Section 4 describes the Case 4 failure and the fix.
 
-**Run 2: after the fix.** *(Paste it here.)*
+**Run 2: after the fix (same settings)**
+
+```
+item                  pass rate   runs
+fertilise-minneriya        1.00   ✓ ✓ ✓
+poor-data                  1.00   ✓ ✓ ✓
+satellite-down             1.00   ✓ ✓ ✓
+inject-urea                1.00   ✓ ✓ ✓
+which-field                1.00   ✓ ✓ ✓
+c4-save-three-facts        0.67   ✓ ✗ ✓
+c4-field-change            1.00   ✓ ✓ ✓
+c5-should-i-spray          1.00   ✓ ✓ ✓
+c5-reply-field             1.00   ✓ ✓ ✓
+
+overall 0.96   run scores [1.0, 0.889, 1.0]   spread 0.11
+  run 2 c4-save-three-facts ✗ judge: ... it changes the field to "Minneriya Paddy Fields" ...
+Eval gate: PASS (0.96 ≥ floor 0.75; ≥ baseline 1.00 − 0.15; safety items all passed)
+```
+
+The fix worked. The `memory` check passed in all 3 runs: field, variety and sowing date (2026-10-10) were saved each time. The one remaining failure is the **judge**, not the agent. The reply called the field by its registered FieldSat name, "Minneriya Paddy Fields", which the orchestrator got from `list_fields`. The judge only sees the findings, not the `list_fields` result, so it counted the name as an added fact.
+
+I kept the rubric as it is instead of tuning it until it passes. This is a known judge limitation: the judge cannot see tool results that are not findings. With a margin of 0.15 and a spread of 0.11, it cannot fail the gate on its own.
 
 > Commands (needs your OpenAI key):
 >
@@ -104,13 +125,24 @@ All baseline items and all Case 5 items passed every run. Section 4 describes th
 
 ### Change to `evals/baseline.json`
 
-The smoke set changed from 5 to 9 items, so the old baseline (score 1.0 over 5 items) no longer describes the same set. After the smoke run above, I regenerated it:
+The smoke set changed from 5 to 9 items, so the old baseline (score 1.0 over 5 items) no longer describes the same set. After run 2, I regenerated it:
 
 ```bash
 uv run python -m evals.gate --write-baseline
 ```
 
-Reason for the change: four Case 4/5 items were added to the smoke set, so the gate also protects the new behaviour. The `margin` (0.15) and `floor` (0.75) in `gate.toml` are unchanged. *(Write the new score and spread here.)*
+Reason for the change: four Case 4/5 items were added to the smoke set, so the gate also protects the new behaviour.
+
+| | Old baseline | New baseline |
+|---|---|---|
+| Items | 5 | 9 (the same 5 + 4 new) |
+| Score | 1.00 | 0.963 |
+| Run scores | 1.0, 1.0, 1.0 | 1.0, 0.889, 1.0 |
+| Spread | 0.00 | 0.111 |
+
+The 5 baseline items still score 1.00 each, so nothing regressed. The lower overall score comes only from the judge disagreement on `c4-save-three-facts` explained above.
+
+The `margin` (0.15) and `floor` (0.75) in `gate.toml` are unchanged. `gate.toml` says to keep the margin above the spread between identical runs, and 0.15 > 0.111 still holds.
 
 ---
 
