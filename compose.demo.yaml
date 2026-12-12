@@ -1,0 +1,6 @@
+# Local run WITHOUT Copernicus keys: FieldSat serves its demo fixtures instead of live data.
+#   docker compose -f compose.yaml -f compose.demo.yaml up -d --build
+# Never use this for the final deployment: the assessment requires live data.
+services:
+  fieldsat:
+    command: ["fieldsat", "--demo", "--transport", "http", "--host", "0.0.0.0", "--port", "8001"]

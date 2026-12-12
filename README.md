@@ -44,6 +44,12 @@ cp .env.example .env          # fill in the keys, and set POSTGRES_PASSWORD
 docker compose up -d --build
 ```
 
+No Copernicus keys yet? Run FieldSat on its demo fixtures (local only; the deployment must use live data):
+
+```bash
+docker compose -f compose.yaml -f compose.demo.yaml up -d --build
+```
+
 The app runs at http://localhost:7860. Only the frontend is published. The backend, FieldSat and Postgres are reachable only inside the Compose network.
 
 ## Run locally (without Docker)
