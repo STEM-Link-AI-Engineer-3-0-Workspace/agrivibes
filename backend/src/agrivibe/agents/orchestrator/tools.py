@@ -94,7 +94,6 @@ def latest_farmer_message(runtime: ToolRuntime) -> str:
 
 @tool(parse_docstring=True)
 async def remember_farmer_facts(
-    quote: str,
     runtime: ToolRuntime[FarmerContext, AgriVibeState],
     field_id: str | None = None,
     variety: str | None = None,
@@ -103,17 +102,18 @@ async def remember_farmer_facts(
     """Save facts about the farmer's farm that the farmer has just stated, so later conversations know them.
 
     Only pass a fact the farmer said in their latest message. Never pass a fact you guessed, looked up or
-    worked out. When a fact changed (a new field, a new variety), pass the new value: it replaces the old.
+    worked out: each fact is checked against the farmer's message. When a fact changed (a new field, a new
+    variety), pass the new value: it replaces the old.
 
     Args:
-        quote: The farmer's exact words that state these facts, copied from their latest message.
         field_id: The field. The FieldSat field ID if you know it (for example SL-PADDY-MINNERIYA),
             otherwise the place name the farmer used.
         variety: The rice variety exactly as the farmer wrote it, for example "BG 300".
-        sowing_date: The sowing date as YYYY-MM-DD. Use the current season's year if the farmer gave none.
+        sowing_date: The sowing date exactly as the farmer wrote it, for example "10 October". Do not add a year
+            the farmer did not give: the app works it out.
     """
     proposed = {k: v for k, v in {"field_id": field_id, "variety": variety, "sowing_date": sowing_date}.items() if v}
-    accepted, rejected = check_facts(proposed, quote, latest_farmer_message(runtime))
+    accepted, rejected = check_facts(proposed, latest_farmer_message(runtime))
     lines, changes = [], []
     if accepted and runtime.store is not None:
         user_id = runtime.context.user_id

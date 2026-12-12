@@ -214,7 +214,7 @@ def test_the_farm_is_remembered_in_a_new_conversation(client, vector_store):
     # effect; remember_farmer_facts does, with the farmer's own words as proof (see test_memory.py).
     replies = dict(FIELD_STATE)
     replies["orchestrator"] = [
-        calls(("remember_farmer_facts", {"field_id": MINNERIYA, "quote": "my Minneriya field"})),
+        calls(("remember_farmer_facts", {"field_id": MINNERIYA})),
         *FIELD_STATE["orchestrator"],
         AIMessage(content="Hello again."),
         AIMessage(content="Hello."),

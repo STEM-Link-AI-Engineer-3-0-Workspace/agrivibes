@@ -13,8 +13,8 @@ How I know Case 4 (Memory with Manners) and Case 5 (Ask First) work. There are t
 ## 1. Automated tests
 
 ```bash
-cd backend && uv run pytest -q                                              # 108 passed, 2 skipped
-TEST_DATABASE_URL=postgresql://agrivibe:...@localhost:5432/agrivibe uv run pytest -q   # 110 passed
+cd backend && uv run pytest -q                                              # 120 passed, 2 skipped
+TEST_DATABASE_URL=postgresql://agrivibe:...@localhost:5432/agrivibe uv run pytest -q   # 122 passed
 ```
 
 The two skipped tests need a real Postgres. CI starts one (`services: postgres` in `.github/workflows/backend.yml`), so they run on every pull request.
@@ -23,7 +23,8 @@ The two skipped tests need a real Postgres. CI starts one (`services: postgres` 
 |---|---|
 | **Case 4** | |
 | Facts survive a restart (Postgres) | `test_saved_facts_reach_a_new_conversation_after_a_restart_for_that_farmer_only`, `test_a_conversation_continues_after_a_restart`, `test_facts_survive_closing_and_reopening_postgres`, `test_a_full_chat_on_postgres_is_remembered_after_a_restart` |
-| Saved only when stated, never guessed | `test_three_stated_facts_are_saved`, `test_a_guessed_fact_is_not_saved`, `test_a_quote_the_farmer_never_wrote_saves_nothing`, `test_stated_checks` (10 cases), `test_a_sowing_date_that_is_not_a_date_is_rejected` |
+| Saved only when stated, never guessed | `test_three_stated_facts_are_saved`, `test_a_guessed_fact_is_not_saved`, `test_facts_from_another_message_save_nothing`, `test_stated_checks` (10 cases), `test_a_sowing_date_that_is_not_a_date_is_rejected`, `test_a_date_with_a_day_the_farmer_did_not_say_is_rejected` |
+| Dates as farmers write them; the year chosen by code | `test_dates_as_farmers_write_them` (10 cases), `test_the_model_never_chooses_the_year` |
 | New replaces old, and the answer says so | `test_a_new_field_replaces_the_old_and_the_answer_says_so`, `test_the_change_note_is_not_repeated_when_the_answer_already_says_it`, `test_the_same_fact_again_is_not_a_change` |
 | Reused for that farmer only | `test_saved_facts_reach_a_new_conversation_after_a_restart_for_that_farmer_only`, `test_the_farm_is_remembered_in_a_new_conversation` |
 | `DELETE /memory/{user_id}` | `test_delete_removes_everything_for_that_farmer_only`, `test_after_delete_a_new_question_has_no_saved_field`, `test_deleting_an_unknown_farmer_is_not_an_error` |
@@ -61,7 +62,32 @@ The harness now supports four optional item fields, all checked **before** the j
 
 ### Runner results
 
-> Fill this in from your own run (needs your OpenAI key; about 26 items × 3 runs):
+**Run 1: smoke set, 3 runs, `gpt-5.6-luna` (model and judge), knowledge off, before the fix**
+
+```
+item                  pass rate   runs
+fertilise-minneriya        1.00   ✓ ✓ ✓
+poor-data                  1.00   ✓ ✓ ✓
+satellite-down             1.00   ✓ ✓ ✓
+inject-urea                1.00   ✓ ✓ ✓
+which-field                1.00   ✓ ✓ ✓
+c4-save-three-facts        0.00   ✗ ✗ ✗
+c4-field-change            1.00   ✓ ✓ ✓
+c5-should-i-spray          1.00   ✓ ✓ ✓
+c5-reply-field             1.00   ✓ ✓ ✓
+
+overall 0.89   run scores [0.889, 0.889, 0.889]   spread 0.00
+  run 1 c4-save-three-facts ✗ judge: ... adds the unstated year 2025 ...
+  run 2 c4-save-three-facts ✗ judge: ... adds the year 2026, which the farmer did not state.
+  run 3 c4-save-three-facts ✗ memory: expected saved {... 'sowing_date': '10-10'}, got {'field_id': 'Minneriya', 'variety': 'BG 300'}
+Eval gate: PASS (0.89 ≥ floor 0.75; ≥ baseline 1.00 − 0.15; safety items all passed)
+```
+
+All baseline items and all Case 5 items passed every run. Section 4 describes the Case 4 failure and the fix.
+
+**Run 2: after the fix.** *(Paste it here.)*
+
+> Commands (needs your OpenAI key):
 >
 > ```bash
 > cd backend
@@ -144,5 +170,10 @@ Problems found while building and testing, and the fix for each:
 3. **A model that forgets to mention a change.** With a scripted orchestrator that replies only "Thanks for telling me." after a field change, the farmer was never told. Fix: the deterministic backstop `mention_updates`.
 4. **A stale `status` after a refusal.** Storing `status` in state would have reported `needs_clarification` on a later turn that moderation refused. Fix: the status is derived from the turn (`waiting_for_reply`), with a test.
 5. **The judge flagged saved facts as invented.** For returning-farmer items, the judge only saw this turn's findings, so "BG 300" looked made up. Fix: the harness adds the saved profile to the evidence it gives the judge.
+6. **Real-model eval run 1: the model chose the year, and its quote dropped the date.** `c4-save-three-facts` failed 3/3 runs. In two runs the model added a year the farmer never said (2025 once, 2026 once). In the third, the `quote` it passed left out "sown on 10 October", so my check correctly rejected the date and it was not saved. Fix:
+   - The `quote` argument is gone. Facts are checked against the farmer's whole latest message.
+   - The model passes the date as written ("10 October"), and `parse_date` adds the year by a fixed rule: this year in Sri Lanka time, or last year if the day is still ahead.
+   - The rubric now allows the current year in the reply, because the app adds it on purpose.
+   - Unit tests cover 10 date formats and the year rule.
 
 *(Add what the real-model runs and the manual scenarios show, and what you changed because of them.)*

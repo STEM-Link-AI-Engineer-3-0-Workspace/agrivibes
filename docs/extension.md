@@ -21,7 +21,8 @@ In the baseline, the orchestrator's store and checkpointer are `InMemoryStore` a
 |---|---|---|
 | Storage | `db/persistence.py`, `compose.yaml` | `open_memory(DATABASE_URL)` opens one psycopg pool and builds LangGraph's `AsyncPostgresStore` (farmer facts) and `AsyncPostgresSaver` (conversations) on it. `setup()` creates or migrates the tables on every start. With no `DATABASE_URL`, it falls back to the in-memory classes, so tests and laptops need no database. A `postgres:17-alpine` service with a named volume runs in Compose and is not published. |
 | What is saved | `agents/orchestrator/memory.py` | One profile per farmer under `("farmers", user_id)`, key `profile`: `field_id`, `variety`, `sowing_date`. Every key is optional. |
-| Saving only stated facts | `tools.py`: `remember_farmer_facts`, `facts.py` | The model proposes facts **plus `quote`**, the farmer's own words. Code then checks deterministically that the quote is in the farmer's latest message and that each fact is in the quote (field place word, variety ignoring spacing, date day + month). Anything else is rejected, recorded as the guardrail event `memory_rejected`, and the orchestrator is told to ask instead. |
+| Saving only stated facts | `tools.py`: `remember_farmer_facts`, `facts.py` | The model proposes facts. Code then checks deterministically that each one is in the farmer's **latest message**: a place word of the field, the variety ignoring spacing, the day and month of the date. Anything else is rejected, recorded as the guardrail event `memory_rejected`, and the orchestrator is told to ask instead. |
+| Dates | `facts.py`: `parse_date` | The model passes the date as the farmer wrote it ("10 October", "10th Oct", "10/10"). **Code** turns it into an ISO date and adds the year: this year in Sri Lanka time, or last year if that day is still ahead. The model never chooses a year. |
 | New replaces old | `remember_farmer_facts` → `memory_updates` state → `ChatService.mention_updates` | A different value overwrites the old one. The change ("field: A → B") goes into the turn's state and the `/chat` response. If the model's answer does not mention the new value, a one-line note is appended, so the farmer is always told. |
 | Reuse, for that farmer only | `remember_the_farm` (async dynamic prompt) | Before every orchestrator model call, it reads the farmer's profile and adds it to the system prompt. The namespace is keyed by `user_id`, so another farmer never sees it. |
 | Delete | `DELETE /memory/{user_id}`, `service/memory.py` | Deletes the profile and every conversation of that farmer. `ChatService` records each thread under `("threads", user_id)` so it can be found and deleted. `GET /memory/{user_id}` shows what is saved. |
@@ -37,7 +38,8 @@ In the baseline, the orchestrator's store and checkpointer are `InMemoryStore` a
 
 - **Prompt only ("only save what the farmer said").** This is cheap, but nothing stops a model from inferring a variety from the farm records. Rejected as the only control. The prompt still says it, but code enforces it.
 - **A second LLM as a checker.** It is more flexible with paraphrases, but it is another non-deterministic call that would itself need evaluating. Rejected for a property this important.
-- **Quote + string check (chosen).** It is deterministic, explainable in one sentence and unit-tested. Its limits are listed below.
+- **String check against the farmer's message (chosen).** It is deterministic, explainable in one sentence and unit-tested. Its limits are listed below.
+- **My first version** asked the model for a `quote` (the farmer's words) and checked facts against that quote. The first real-model eval run showed two problems. The model's quote sometimes left out the date, so a stated date was rejected. And the model invented the year (2025 in one run, 2026 in another). Checking against the whole message, and letting code choose the year, fixed both (see `docs/evaluation.md`).
 
 ### Trade-offs
 
