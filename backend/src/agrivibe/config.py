@@ -62,5 +62,9 @@ class Settings(BaseSettings):
     max_model_calls: int = 12
     max_tool_calls: int = 10
 
+    # Case 5: ask one short clarifying question when a decision or field question misses its field or problem.
+    # ASK_FIRST=false switches it off (one model call per message less, but AgriVibe may guess).
+    ask_first: bool = True
+
     # Lesson 3: the LLM-as-judge used by evals/ and post-deployment evaluation. Pin it; change it on purpose.
     judge_model: str = "openai:gpt-5.6-luna"

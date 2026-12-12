@@ -149,6 +149,7 @@ def build_chat_service(
         advisory_agent,
         checkpointer=checkpointer,
         store=store,
+        clarifier=model if settings.ask_first else None,
         guardrails=[*orchestrator_guardrails(
             settings,
             openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)

@@ -3,6 +3,7 @@ from uuid import uuid4
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage
 
+from agrivibe.agents.orchestrator.clarify import waiting_for_reply
 from agrivibe.agents.orchestrator.memory import FarmerContext
 from agrivibe.core.guardrails import start_recording
 from agrivibe.core.tracing import Observability, run_config
@@ -99,6 +100,7 @@ class ChatService:
             user_id=user_id,
             thread_id=thread_id,
             answer=mention_updates(result["messages"][-1].text, updates),
+            status="needs_clarification" if waiting_for_reply(result) else "answered",
             tools_called=tools_called(current_turn(result["messages"])),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},

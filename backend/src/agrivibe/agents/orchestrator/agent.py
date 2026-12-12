@@ -3,6 +3,7 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
 
+from agrivibe.agents.orchestrator.clarify import AskFirst
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, remember_the_farm
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
 from agrivibe.agents.orchestrator.tools import make_specialist_tools, remember_farmer_facts, save_requirements
@@ -19,6 +20,7 @@ def build_orchestrator(
     checkpointer: Checkpointer = None,
     store: BaseStore | None = None,
     guardrails=(),
+    clarifier: BaseChatModel | None = None,
 ):
     """Builds the orchestrator: the one agent the farmer talks to.
 
@@ -37,6 +39,8 @@ def build_orchestrator(
             farmer can ask follow-up questions.
         store: Long-term memory shared by every thread. Holds each farmer's stated facts (Case 4).
         guardrails: Middleware that runs before the rest (Lesson 3): moderation, PII redaction, call limits.
+        clarifier: The model that reads each message for Case 5 (Ask First). With it, a question that misses
+            an important detail gets one short clarifying question before any specialist runs. None: off.
 
     Returns:
         A compiled agent graph. Run it with `ainvoke`, a `thread_id` and a `FarmerContext`.
@@ -51,7 +55,9 @@ def build_orchestrator(
         model,
         tools=tools,
         system_prompt=fieldsat.prompt(SYSTEM_PROMPT),
-        middleware=[*guardrails, remember_the_farm],
+        # Order matters: guardrails refuse a bad message first, then Ask First may stop the turn with a question,
+        # and only then does the orchestrator's model run, with the farmer's saved facts in its prompt.
+        middleware=[*guardrails, *([AskFirst(clarifier)] if clarifier is not None else []), remember_the_farm],
         state_schema=AgriVibeState,
         context_schema=FarmerContext,
         checkpointer=checkpointer,
