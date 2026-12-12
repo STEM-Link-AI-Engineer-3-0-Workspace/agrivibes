@@ -30,6 +30,14 @@ DATASET = "agrivibe-golden"
 RESULTS = Path(__file__).parent / "results"
 
 
+def conversation(item: Item) -> str:
+    """The farmer's side of the conversation for the judge: earlier messages first, the scored one last."""
+    if not item.history:
+        return item.input
+    earlier = "\n".join(f"Earlier message: {m}" for m in item.history)
+    return f"{earlier}\nLatest message (answer this one): {item.input}"
+
+
 class Runner:
     """Answers and scores golden items, with the agents and judge built once (in the one event loop we use)."""
 
@@ -43,14 +51,25 @@ class Runner:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
-        reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
-        return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+        user_id = f"eval-{item.id}-{tag}"
+        if item.profile:  # a returning farmer: their facts are already saved (Case 4)
+            await service.memory.store.aput(("farmers", user_id), "profile", dict(item.profile))
+        thread_id = None
+        for earlier in item.history:  # the turns before the scored one, on the same thread (Case 5)
+            thread_id = (await service.chat(earlier, user_id=user_id, thread_id=thread_id)).thread_id
+        reply = await service.chat(item.input, user_id=user_id, thread_id=thread_id)
+        saved = dict(await service.memory.facts(user_id))
+        evidence = evidence_text(reply.findings)
+        if item.profile:  # the judge must know what the farmer told us before, or it flags those facts as made up
+            evidence = f"Facts the farmer stated in an earlier conversation: {item.profile}\n\n{evidence}"
+        return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence,
+                "guardrails": reply.guardrails, "status": reply.status, "saved": saved}
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"])
+        checks = deterministic_checks(item, output["answer"], output["tools"], output.get("status"),
+                                      output.get("saved"))
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
-            verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
+            verdict = await self.judge.grade(conversation(item), output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
         else:
             checks["judge"] = (False, "skipped: a deterministic check failed")
