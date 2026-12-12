@@ -6,6 +6,8 @@
   `messages` belong to the orchestrator alone. `requirements` and `findings` are the shared
   workflow state: specialist tools read the requirements and write their findings.
 - Store: what outlives a conversation. Each farmer's field, under ("farmers", user_id).
+- Case 5 (Ask First): `clarification` holds a question the orchestrator is waiting to have
+  answered, and `stop_asking` tells it not to ask another (see intake.py).
 """
 
 from dataclasses import dataclass
@@ -51,11 +53,21 @@ def merge_findings(current: dict[str, Finding], update: dict[str, Finding]) -> d
     return current | update
 
 
+class Clarification(TypedDict):
+    """A question AskFirst asked and is waiting to have answered (Case 5)."""
+
+    messages: list[str]  # the farmer's messages since the question started: the question first, then answers
+    asked: int  # questions asked in a row so far
+    waiting_for: str  # the detail the last question asked for: "field" or "problem"
+
+
 class AgriVibeState(AgentState):
     """The orchestrator's state: its messages, plus the shared workflow state."""
 
     requirements: NotRequired[Requirements]
     findings: Annotated[dict[str, Finding], merge_findings]
+    clarification: NotRequired[Clarification | None]
+    stop_asking: NotRequired[bool]
 
 
 @dynamic_prompt
@@ -66,6 +78,11 @@ def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     farmer talked about last time.
     """
     prompt = request.system_prompt or ""
+    if request.state.get("stop_asking"):  # Case 5: the farmer has already answered the questions allowed
+        prompt += (
+            "\n\nThe farmer has already answered your follow-up questions. Do not ask another question. "
+            "Answer with what you have, and say which detail is missing."
+        )
     store = request.runtime.store
     # Without a store (the orchestrator was built without one) there is nothing to remember.
     saved = store.get(("farmers", request.runtime.context.user_id), "farm") if store else None

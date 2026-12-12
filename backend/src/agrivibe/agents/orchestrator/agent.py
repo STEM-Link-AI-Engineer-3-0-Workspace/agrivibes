@@ -3,6 +3,7 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
 
+from agrivibe.agents.orchestrator.intake import AskFirst, Classifier
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, remember_the_farm
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
 from agrivibe.agents.orchestrator.tools import make_specialist_tools, save_requirements
@@ -19,6 +20,7 @@ def build_orchestrator(
     checkpointer: Checkpointer = None,
     store: BaseStore | None = None,
     guardrails=(),
+    ask_first: Classifier | None = None,
 ):
     """Builds the orchestrator: the one agent the farmer talks to.
 
@@ -37,6 +39,9 @@ def build_orchestrator(
             farmer can ask follow-up questions.
         store: Long-term memory shared by every thread. Holds each farmer's saved field.
         guardrails: Middleware that runs before the rest (Lesson 3): moderation, PII redaction, call limits.
+        ask_first: Case 5. A classifier for the farmer's message (`llm_classifier(model)` in the app).
+            When given, AskFirst asks one short question for a missing field or problem before any
+            specialist runs. None leaves the orchestrator as it was (the older tests build it that way).
 
     Returns:
         A compiled agent graph. Run it with `ainvoke`, a `thread_id` and a `FarmerContext`.
@@ -50,7 +55,8 @@ def build_orchestrator(
         model,
         tools=tools,
         system_prompt=fieldsat.prompt(SYSTEM_PROMPT),
-        middleware=[*guardrails, remember_the_farm],
+        # Guardrails first, so blocked input never reaches the AskFirst classifier.
+        middleware=[*guardrails, *([AskFirst(ask_first)] if ask_first else []), remember_the_farm],
         state_schema=AgriVibeState,
         context_schema=FarmerContext,
         checkpointer=checkpointer,

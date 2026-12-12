@@ -71,11 +71,15 @@ class ChatService:
         )
         if self.observability is not None and trace_id is not None:
             self.observability.record_events(trace_id, events)
+        # Case 5: AskFirst leaves a clarification in state only when it ended this run with a question.
+        clarification = result.get("clarification")
         return ChatResponse(
             message=message,
             user_id=user_id,
             thread_id=thread_id,
             answer=result["messages"][-1].text,
+            status="needs_clarification" if clarification else "answered",
+            asking_for=clarification["waiting_for"] if clarification else None,
             tools_called=tools_called(current_turn(result["messages"])),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},
