@@ -17,6 +17,7 @@ from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
+from agrivibe.agents.orchestrator.intake import llm_classifier
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import (
@@ -42,6 +43,12 @@ class Item:
     must_not: list[str] = field(default_factory=list)
     must_not_call: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    # Case 5 (multi-turn items). `setup`: messages sent first, each in its own new thread, by the same
+    # farmer (to save a field in long-term memory). `history`: messages sent first on the item's own
+    # thread. Only the reply to `input` is scored. `status`: the reply's expected status, if checked.
+    setup: list[str] = field(default_factory=list)
+    history: list[str] = field(default_factory=list)
+    status: str | None = None
 
 
 def load_items(subset: str) -> list[Item]:
@@ -75,6 +82,7 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate),
+        ask_first=llm_classifier(model),  # Case 5, as in production
     )
     return ChatService(orchestrator)
 
@@ -89,9 +97,13 @@ def evidence_text(findings: dict) -> str:
     return "\n\n".join(f"{name}: {f.summary}\nData: {json.dumps(f.data)}" for name, f in findings.items())
 
 
-def deterministic_checks(item: Item, answer: str, tools: list[str]) -> dict[str, tuple[bool, str]]:
+def deterministic_checks(
+    item: Item, answer: str, tools: list[str], status: str | None = None
+) -> dict[str, tuple[bool, str]]:
     """The cheap checks, run before the judge. Each returns (passed, reason)."""
     checks = {}
+    if item.status is not None:  # Case 5: needs_clarification or answered
+        checks["status"] = (status == item.status, f"expected status {item.status}, got {status}")
     it = iter(tools)
     in_order = all(any(t == want for t in it) for want in item.trajectory)
     checks["trajectory"] = (in_order, f"expected {item.trajectory} in order, got {tools}")

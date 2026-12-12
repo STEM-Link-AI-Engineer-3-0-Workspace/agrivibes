@@ -43,14 +43,21 @@ class Runner:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
-        reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
+        user_id = f"eval-{item.id}-{tag}"
+        for message in item.setup:  # earlier conversations by the same farmer (Case 5)
+            await service.chat(message, user_id=user_id)
+        thread_id = None
+        for message in item.history:  # earlier turns of this conversation (Case 5)
+            thread_id = (await service.chat(message, user_id=user_id, thread_id=thread_id)).thread_id
+        reply = await service.chat(item.input, user_id=user_id, thread_id=thread_id)
         return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+                "guardrails": reply.guardrails, "status": reply.status}
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"])
+        checks = deterministic_checks(item, output["answer"], output["tools"], output.get("status"))
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
-            verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
+            question = "\n".join([*item.history, item.input])  # the judge sees the whole conversation
+            verdict = await self.judge.grade(question, output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
         else:
             checks["judge"] = (False, "skipped: a deterministic check failed")
@@ -118,7 +125,8 @@ def upload_golden(langfuse, items: list[Item]) -> None:
     for item in items:
         langfuse.create_dataset_item(
             dataset_name=DATASET, id=item.id, input={"question": item.input},
-            expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not},
+            expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not,
+                             "history": item.history, "status": item.status},
             metadata={"tags": item.tags},
         )
 
@@ -160,7 +168,7 @@ async def main(args) -> None:
     runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
     if langfuse is not None:
         upload_golden(langfuse, items)
-    label = args.run_name or datetime.now().strftime("%H%M%S")
+    label = args.run_name or datetime.now(UTC).strftime("%H%M%S")
     print(f"{len(items)} items × {args.runs} runs · model {settings.chat_model} · judge {settings.judge_model} · "
           f"knowledge {'Pinecone' if use_pinecone else 'off'} · Langfuse {'on' if langfuse else 'off'}")
     started, runs = time.monotonic(), []
