@@ -1,5 +1,6 @@
 """PostgreSQL persistence test infrastructure and URL/schema safety guards (Phase 2.4a)."""
 
+import asyncio
 import os
 import re
 import shlex
@@ -8,7 +9,17 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from langchain_core.messages import AIMessage
 from psycopg import sql
+
+from agrivibe.agents.advisory import build_advisory_agent
+from agrivibe.agents.farm_context import build_farm_context_agent
+from agrivibe.agents.fieldoracle import build_fieldoracle_agent
+from agrivibe.agents.orchestrator import build_orchestrator
+from agrivibe.agents.weather import build_weather_agent
+from agrivibe.db.postgres import database_resources
+from agrivibe.service.chatting import ChatService
+from tests.fakes import FakeVectorStore, ScriptedChatModel, load_fake_fieldsat
 
 ALLOWED_TEST_DB_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 ALLOWED_TEST_DB_SCHEMES = frozenset({"postgres", "postgresql"})
@@ -242,7 +253,189 @@ def test_cleanup_guard_rejects_public_and_non_fixture_schemas(bad_schema):
         with_search_path("postgresql://user:pw@127.0.0.1:5433/agrivibe_test", bad_schema)
 
 
+def _tool_call(name: str, args: dict, call_id: str = "call-0") -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+async def _make_chat_service(checkpointer, store, orchestrator_replies: list[AIMessage]):
+    """Build a fresh ChatService + orchestrator backed by the given PostgreSQL checkpointer and store."""
+    fieldsat = await load_fake_fieldsat()
+    vector_store = FakeVectorStore()
+    orchestrator_model = ScriptedChatModel(replies=list(orchestrator_replies))
+    orchestrator = build_orchestrator(
+        orchestrator_model,
+        fieldsat,
+        build_weather_agent(ScriptedChatModel(replies=[]), fieldsat),
+        build_farm_context_agent(ScriptedChatModel(replies=[]), fieldsat),
+        build_fieldoracle_agent(ScriptedChatModel(replies=[]), vector_store),
+        build_advisory_agent(ScriptedChatModel(replies=[])),
+        checkpointer=checkpointer,
+        store=store,
+    )
+    return ChatService(orchestrator), orchestrator_model
+
+
 @pytest.mark.postgres
-def test_postgres_fixture_skips_when_test_database_url_unset(postgres_schema_url):
-    """Smoke check for the postgres marker & fixture; Phase 2.4b–d add real persistence tests."""
-    assert "search_path=test_agrivibe_" in postgres_schema_url
+def test_chat_service_memory_persists_across_recreated_backend(postgres_schema_url):
+    """Real ChatService + save_requirements() persists to PostgreSQL and survives recreated backend resources."""
+
+    async def run():
+        # Instance A: open real PostgreSQL resources, run save_requirements via ChatService.chat(), then close.
+        async with database_resources(postgres_schema_url) as (_pool_a, store_a, checkpointer_a):
+            service_a, _model_a = await _make_chat_service(
+                checkpointer_a,
+                store_a,
+                [
+                    _tool_call(
+                        "save_requirements",
+                        {
+                            "field_id": "SL-PADDY-MINNERIYA",
+                            "crop": "paddy",
+                            "problem": "check stress",
+                            "timeframe": "now",
+                        },
+                    ),
+                    AIMessage(content="Saved your Minneriya paddy field."),
+                ],
+            )
+            reply_a = await service_a.chat("Check my Minneriya paddy field.", user_id="farmer-a")
+            assert reply_a.tools_called == ["save_requirements"]
+            thread_a = reply_a.thread_id
+            saved_a = await store_a.aget(("farmers", "farmer-a"), "farm")
+            assert saved_a is not None
+            assert saved_a.value == {"field_id": "SL-PADDY-MINNERIYA", "crop": "paddy"}
+            del service_a, _model_a
+
+        # Instance B: completely fresh database pool, store, checkpointer, graph, and ChatService.
+        async with database_resources(postgres_schema_url) as (_pool_b, store_b, checkpointer_b):
+            service_b, model_b = await _make_chat_service(
+                checkpointer_b,
+                store_b,
+                [AIMessage(content="Hello again.")],
+            )
+            reply_b = await service_b.chat("Hi", user_id="farmer-a", thread_id=None)
+            assert reply_b.thread_id != thread_a
+            system_prompt = model_b.received[0][0].text
+            assert "This farmer's saved field is SL-PADDY-MINNERIYA (paddy)." in system_prompt
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_low_level_store_jsonb_persistence_and_update_across_reconnect(postgres_schema_url):
+    """Low-level AsyncPostgresStore JSONB persistence & update test (NOT application-level fact extraction)."""
+
+    async def run():
+        initial_facts = {
+            "field_id": "SL-PADDY-MINNERIYA",
+            "crop": "paddy",
+            "variety": "BG 300",
+            "sowing_date": "2026-10-10",
+        }
+
+        async with database_resources(postgres_schema_url) as (_pool_a, store_a, _cp_a):
+            await store_a.aput(("farmers", "farmer-jsonb"), "farm", initial_facts)
+
+        async with database_resources(postgres_schema_url) as (_pool_b, store_b, _cp_b):
+            loaded = await store_b.aget(("farmers", "farmer-jsonb"), "farm")
+            assert loaded is not None
+            assert loaded.value == initial_facts
+
+            updated = {**loaded.value, "variety": "BG 352"}
+            await store_b.aput(("farmers", "farmer-jsonb"), "farm", updated)
+
+        async with database_resources(postgres_schema_url) as (_pool_c, store_c, _cp_c):
+            reloaded = await store_c.aget(("farmers", "farmer-jsonb"), "farm")
+            assert reloaded is not None
+            assert reloaded.value == {
+                "field_id": "SL-PADDY-MINNERIYA",
+                "crop": "paddy",
+                "variety": "BG 352",
+                "sowing_date": "2026-10-10",
+            }
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_farmer_memory_isolation_and_low_level_adelete(postgres_schema_url):
+    """Farmer isolation + low-level store.adelete() test (NOT a DELETE /memory API test)."""
+
+    async def run():
+        # Instance A: save distinct farms for farmer-a and farmer-b through ChatService + save_requirements.
+        async with database_resources(postgres_schema_url) as (_pool_a, store_a, checkpointer_a):
+            service_a, _model_a = await _make_chat_service(
+                checkpointer_a,
+                store_a,
+                [
+                    _tool_call(
+                        "save_requirements",
+                        {
+                            "field_id": "SL-PADDY-MINNERIYA",
+                            "crop": "paddy",
+                            "problem": "check rain",
+                            "timeframe": "now",
+                        },
+                        call_id="save-a",
+                    ),
+                    AIMessage(content="Saved farmer A."),
+                    _tool_call(
+                        "save_requirements",
+                        {
+                            "field_id": "SL-TEA-PEDRO",
+                            "crop": "tea",
+                            "problem": "check health",
+                            "timeframe": "now",
+                        },
+                        call_id="save-b",
+                    ),
+                    AIMessage(content="Saved farmer B."),
+                ],
+            )
+            reply_a = await service_a.chat("Check Minneriya.", user_id="farmer-a")
+            reply_b = await service_a.chat("Check Pedro tea.", user_id="farmer-b")
+            assert reply_a.tools_called == ["save_requirements"]
+            assert reply_b.tools_called == ["save_requirements"]
+            thread_a, thread_b = reply_a.thread_id, reply_b.thread_id
+            del service_a, _model_a
+
+        # Instance B: verify isolation in new threads, then delete farmer-a's memory at the Store layer.
+        async with database_resources(postgres_schema_url) as (_pool_b, store_b, checkpointer_b):
+            service_b, model_b = await _make_chat_service(
+                checkpointer_b,
+                store_b,
+                [AIMessage(content="Hi A."), AIMessage(content="Hi B.")],
+            )
+            new_a = await service_b.chat("Hi", user_id="farmer-a", thread_id=None)
+            new_b = await service_b.chat("Hi", user_id="farmer-b", thread_id=None)
+            assert new_a.thread_id != thread_a
+            assert new_b.thread_id != thread_b
+
+            prompt_a = model_b.received[0][0].text
+            prompt_b = model_b.received[1][0].text
+            assert "SL-PADDY-MINNERIYA (paddy)" in prompt_a
+            assert "SL-TEA-PEDRO" not in prompt_a
+            assert "SL-TEA-PEDRO (tea)" in prompt_b
+            assert "SL-PADDY-MINNERIYA" not in prompt_b
+
+            await store_b.adelete(("farmers", "farmer-a"), "farm")
+            del service_b, model_b
+
+        # Instance C: verify farmer-a's memory is gone while farmer-b's memory persists intact.
+        async with database_resources(postgres_schema_url) as (_pool_c, store_c, checkpointer_c):
+            assert await store_c.aget(("farmers", "farmer-a"), "farm") is None
+            saved_b = await store_c.aget(("farmers", "farmer-b"), "farm")
+            assert saved_b is not None
+            assert saved_b.value == {"field_id": "SL-TEA-PEDRO", "crop": "tea"}
+
+            service_c, model_c = await _make_chat_service(
+                checkpointer_c,
+                store_c,
+                [AIMessage(content="Hi A again."), AIMessage(content="Hi B again.")],
+            )
+            await service_c.chat("Hi", user_id="farmer-a", thread_id=None)
+            await service_c.chat("Hi", user_id="farmer-b", thread_id=None)
+            assert "This farmer's saved field" not in model_c.received[0][0].text
+            assert "This farmer's saved field is SL-TEA-PEDRO (tea)." in model_c.received[1][0].text
+
+    asyncio.run(run())
