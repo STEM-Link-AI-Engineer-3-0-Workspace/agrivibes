@@ -5,14 +5,297 @@
 - State (`AgriVibeState`): one conversation, saved per thread_id by the checkpointer.
   `messages` belong to the orchestrator alone. `requirements` and `findings` are the shared
   workflow state: specialist tools read the requirements and write their findings.
-- Store: what outlives a conversation. Each farmer's field, under ("farmers", user_id).
+- Store: what outlives a conversation. Each farmer's saved farm facts, under ("farmers", user_id).
 """
 
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date
 from typing import Annotated, Any, NotRequired, TypedDict
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import ModelRequest, dynamic_prompt
+from langchain_core.messages import BaseMessage, HumanMessage
+from pydantic import BaseModel, ConfigDict, Field
+
+FACT_FIELDS = ("field_id", "field_name", "crop", "variety", "sowing_date")
+
+_ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+_AMBIGUOUS_PHRASES = (
+    "unknown",
+    "n/a",
+    "none",
+    "null",
+    "maybe",
+    "not sure",
+    "unsure",
+    "approx",
+    "approximately",
+    "around",
+    "probably",
+    "roughly",
+    "last week",
+    "last month",
+    "recently",
+    "yesterday",
+    "today",
+    "soon",
+)
+_AMBIGUOUS_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(phrase) for phrase in _AMBIGUOUS_PHRASES) + r")\b",
+    re.IGNORECASE,
+)
+_MONTH_NAMES: dict[int, tuple[str, ...]] = {
+    1: ("january", "jan"),
+    2: ("february", "feb"),
+    3: ("march", "mar"),
+    4: ("april", "apr"),
+    5: ("may",),
+    6: ("june", "jun"),
+    7: ("july", "jul"),
+    8: ("august", "aug"),
+    9: ("september", "sept", "sep"),
+    10: ("october", "oct"),
+    11: ("november", "nov"),
+    12: ("december", "dec"),
+}
+
+
+class EvidencedFact(BaseModel):
+    """A normalized farmer fact paired with verbatim evidence from the latest farmer message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    value: str = Field(description="Normalized fact value (e.g. 'SL-PADDY-MINNERIYA', 'Bg 300', '2026-10-10').")
+    evidence: str = Field(
+        description="Exact short phrase copied verbatim from the farmer's latest message supporting this value."
+    )
+
+
+class FarmerMemoryRecord(BaseModel):
+    """Long-term farmer facts stored under ('farmers', user_id), key 'farm'."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    field_id: str | None = None
+    field_name: str | None = None
+    crop: str | None = None
+    variety: str | None = None
+    sowing_date: str | None = None
+
+    def to_store_dict(self) -> dict[str, str]:
+        return {k: v for k, v in self.model_dump(exclude_none=True).items() if isinstance(v, str) and v.strip()}
+
+
+@dataclass(frozen=True)
+class FactValidationResult:
+    """Outcome of validating evidenced farmer-fact candidates against the latest farmer message."""
+
+    accepted: dict[str, str] = field(default_factory=dict)
+    rejected: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FactUpdateResult:
+    """Result of merging validated farmer facts into an existing farm memory record."""
+
+    merged: dict[str, Any] = field(default_factory=dict)
+    added: dict[str, str] = field(default_factory=dict)
+    updated: dict[str, tuple[str, str]] = field(default_factory=dict)
+    unchanged: list[str] = field(default_factory=list)
+    rejected: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.added or self.updated)
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _value_matches_evidence(value: str, evidence: str) -> bool:
+    """Boundary-aware match allowing space/hyphen variants (Bg 300 / Bg-300 / Bg300) without partial-token matches."""
+    parts = re.findall(r"[a-z]+|\d+", value.casefold())
+    if not parts:
+        return False
+    pattern = r"(?<![a-z0-9])" + r"[\s-]*".join(re.escape(part) for part in parts) + r"(?![a-z0-9])"
+    return bool(re.search(pattern, _normalize_text(evidence)))
+
+
+def _is_ambiguous(text: str) -> bool:
+    return bool(_AMBIGUOUS_PATTERN.search(text))
+
+
+def latest_human_segments(messages: Sequence[BaseMessage]) -> tuple[str, ...]:
+    """Return text segments from ONLY the latest HumanMessage without crossing non-text content boundaries.
+
+    Ignores earlier human turns, AIMessages, ToolMessages, and unsupported non-text blocks.
+    """
+    human_messages = [m for m in messages if isinstance(m, HumanMessage)]
+    if not human_messages:
+        return ()
+
+    content = human_messages[-1].content
+    if isinstance(content, str):
+        cleaned = content.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(content, list):
+        segments: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                cleaned = block.strip()
+                if cleaned:
+                    segments.append(cleaned)
+            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                cleaned = block["text"].strip()
+                if cleaned:
+                    segments.append(cleaned)
+        return tuple(segments)
+    return ()
+
+
+def latest_human_text(messages: Sequence[BaseMessage]) -> str:
+    """Return joined text from ONLY the latest HumanMessage (for display/simple callers)."""
+    return " ".join(latest_human_segments(messages))
+
+
+def _evidence_matches_date(parsed: date, evidence: str) -> bool:
+    """Verify the evidence contains one complete date expression with exact year, month, and day together."""
+    norm = _normalize_text(evidence)
+    year_str = f"{parsed.year:04d}"
+    month = parsed.month
+    day = parsed.day
+
+    # 1. Exact ISO YYYY-MM-DD
+    if re.search(rf"(?<!\d){year_str}-{month:02d}-{day:02d}(?!\d)", norm):
+        return True
+
+    month_names = "|".join(_MONTH_NAMES[month])
+    day_pattern = rf"(?:0?{day})(?:st|nd|rd|th)?"
+
+    # 2. Complete English month-name date expressions containing day, month, and 4-digit year together
+    if re.search(rf"(?<!\d){day_pattern}\s+(?:of\s+)?(?:{month_names}),?\s+{year_str}(?!\d)", norm):
+        return True
+    if re.search(rf"\b(?:{month_names})\s+{day_pattern},?\s+{year_str}(?!\d)", norm):
+        return True
+
+    # 3. Complete numeric DMY (Sri Lankan) or YMD with explicit separators
+    if re.search(rf"(?<!\d)0?{day}[/-]0?{month}[/-]{year_str}(?!\d)", norm):
+        return True
+    if re.search(rf"(?<!\d){year_str}[/-]0?{month}[/-]0?{day}(?!\d)", norm):
+        return True
+
+    return False
+
+
+def validate_evidenced_facts(
+    candidates: Mapping[str, EvidencedFact | None],
+    latest_farmer_source: str | Sequence[str],
+) -> FactValidationResult:
+    """Validate each evidenced fact against the farmer's latest message segment(s).
+
+    - Evidence must appear verbatim (case/whitespace-normalized) inside a single text segment
+      of the farmer's latest message (never crossing image/non-text block boundaries).
+    - Canonical `field_id` must appear explicitly in the evidence (never inferred from a zone name).
+    - `sowing_date` must be a valid strict YYYY-MM-DD date with one complete matching date expression.
+    - Ambiguous/placeholder values or evidence are rejected.
+    """
+    accepted: dict[str, str] = {}
+    rejected: dict[str, str] = {}
+
+    if isinstance(latest_farmer_source, str):
+        norm_segments = tuple(s for s in (_normalize_text(latest_farmer_source),) if s)
+    else:
+        norm_segments = tuple(s for seg in latest_farmer_source if isinstance(seg, str) and (s := _normalize_text(seg)))
+
+    for key, fact in candidates.items():
+        if fact is None:
+            continue
+        if key not in FACT_FIELDS:
+            rejected[key] = f"unsupported fact field '{key}'"
+            continue
+        if not norm_segments:
+            rejected[key] = "no latest farmer message available to verify evidence"
+            continue
+
+        value = fact.value.strip()
+        evidence = fact.evidence.strip()
+        if not value:
+            rejected[key] = "fact value is empty"
+            continue
+        if len(evidence) < 2:
+            rejected[key] = "evidence phrase is missing or too short"
+            continue
+        if _is_ambiguous(value) or _is_ambiguous(evidence):
+            rejected[key] = "fact or evidence is ambiguous; ask farmer to clarify"
+            continue
+
+        norm_evidence = _normalize_text(evidence)
+        if not any(norm_evidence in seg for seg in norm_segments):
+            rejected[key] = "evidence was not found in the farmer's latest message"
+            continue
+
+        if key == "field_id":
+            # Canonical field_id must be explicitly stated by the farmer, never inferred from a zone name.
+            if not re.search(rf"(?<![a-z0-9-]){re.escape(value.casefold())}(?![a-z0-9-])", norm_evidence):
+                rejected[key] = "canonical field_id must be explicitly stated in the farmer's message"
+                continue
+            accepted[key] = value.upper()
+        elif key == "sowing_date":
+            if not _ISO_DATE_PATTERN.fullmatch(value):
+                rejected[key] = "sowing_date must be strict YYYY-MM-DD; ask farmer to confirm the full date"
+                continue
+            try:
+                parsed_date = date.fromisoformat(value)
+            except ValueError:
+                rejected[key] = "sowing_date is not a valid calendar date"
+                continue
+            if not _evidence_matches_date(parsed_date, evidence):
+                rejected[key] = (
+                    "evidence must contain one complete date expression with matching 4-digit year, month, and day"
+                )
+                continue
+            accepted[key] = parsed_date.isoformat()
+        else:
+            # field_name, crop, variety: boundary-aware match in evidence.
+            if not _value_matches_evidence(value, evidence):
+                rejected[key] = f"value '{value}' is not supported by the provided evidence"
+                continue
+            accepted[key] = value
+
+    return FactValidationResult(accepted=accepted, rejected=rejected)
+
+
+def merge_farmer_facts(
+    existing: Mapping[str, Any] | None,
+    validation: FactValidationResult,
+) -> FactUpdateResult:
+    """Merge validated facts into an existing farm record while preserving unrelated Store keys."""
+    merged: dict[str, Any] = dict(existing) if existing else {}
+    added: dict[str, str] = {}
+    updated: dict[str, tuple[str, str]] = {}
+    unchanged: list[str] = []
+
+    for key, new_value in validation.accepted.items():
+        old_value = merged.get(key)
+        if old_value is None:
+            merged[key] = new_value
+            added[key] = new_value
+        elif old_value != new_value:
+            merged[key] = new_value
+            updated[key] = (str(old_value), new_value)
+        else:
+            unchanged.append(key)
+
+    return FactUpdateResult(
+        merged=merged,
+        added=added,
+        updated=updated,
+        unchanged=unchanged,
+        rejected=dict(validation.rejected),
+    )
 
 
 @dataclass
@@ -58,18 +341,56 @@ class AgriVibeState(AgentState):
     findings: Annotated[dict[str, Finding], merge_findings]
 
 
+def format_saved_farm_facts(raw: Mapping[str, Any] | None) -> str:
+    """Safely format only recognized farm facts for system-prompt injection.
+
+    Unrelated Store metadata keys are preserved in storage by `merge_farmer_facts`
+    and intentionally excluded from prompt rendering here.
+    """
+    if not raw or not isinstance(raw, Mapping):
+        return ""
+    recognized = {
+        key: value.strip()
+        for key in FACT_FIELDS
+        if isinstance((value := raw.get(key)), str) and value.strip()
+    }
+    facts = FarmerMemoryRecord.model_validate(recognized).to_store_dict()
+    if not facts:
+        return ""
+
+    sections: list[str] = []
+    if "field_id" in facts and "crop" in facts:
+        sections.append(
+            f"This farmer's saved field is {facts['field_id']} ({facts['crop']}). "
+            "Use it when they do not name a field."
+        )
+
+    has_extra_facts = any(k not in {"field_id", "crop"} for k in facts)
+    if has_extra_facts or not sections:
+        lines = "\n".join(f"- {key}: {facts[key]}" for key in FACT_FIELDS if key in facts)
+        sections.append(
+            "Saved farm facts:\n"
+            f"{lines}\n"
+            "Use these saved facts when relevant. Do not assume missing facts."
+        )
+
+    return "\n\n".join(sections)
+
+
 @dynamic_prompt
 async def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
-    """Adds the farmer's saved field, from the store, to the orchestrator's system prompt.
+    """Adds the farmer's saved facts, from the store, to the orchestrator's system prompt.
 
-    This runs before every model call, so a new conversation already knows the field the
-    farmer talked about last time.
+    This runs before every model call, so a new conversation already knows the facts the
+    farmer provided last time.
     """
     prompt = request.system_prompt or ""
     store = request.runtime.store
     # Without a store (the orchestrator was built without one) there is nothing to remember.
     saved = await store.aget(("farmers", request.runtime.context.user_id), "farm") if store else None
-    if saved is None:
+    if saved is None or not saved.value:
         return prompt
-    farm = saved.value
-    return prompt + f"\n\nThis farmer's saved field is {farm['field_id']} ({farm['crop']}). Use it when they do not name a field."
+    block = format_saved_farm_facts(saved.value)
+    if not block:
+        return prompt
+    return f"{prompt}\n\n{block}"
