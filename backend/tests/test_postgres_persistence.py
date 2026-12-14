@@ -4,19 +4,24 @@ import asyncio
 import os
 import re
 import shlex
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from psycopg import sql
+from psycopg_pool import AsyncConnectionPool
 
+from agrivibe import main
 from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
 from agrivibe.agents.weather import build_weather_agent
+from agrivibe.config import Settings
 from agrivibe.db.postgres import database_resources
 from agrivibe.service.chatting import ChatService
 from tests.fakes import FakeVectorStore, ScriptedChatModel, load_fake_fieldsat
@@ -594,3 +599,105 @@ def test_low_level_adelete_thread_isolates_checkpoints(postgres_schema_url):
             ]
 
     asyncio.run(run())
+
+
+def _extract_test_schema(scoped_url: str) -> str:
+    params = dict(parse_qsl(urlsplit(scoped_url).query, keep_blank_values=True))
+    options = params.get("options", "")
+    for token in shlex.split(options):
+        if token.startswith("-csearch_path="):
+            return validate_test_schema_name(token.removeprefix("-csearch_path="))
+    raise AssertionError("Scoped URL did not contain a valid -csearch_path option.")
+
+
+@pytest.mark.postgres
+def test_migrations_created_in_test_schema_not_public(postgres_schema_url):
+    """Verify Store and Checkpointer migrations coexist in the generated test schema, not public."""
+    schema = _extract_test_schema(postgres_schema_url)
+    expected_tables = {
+        "store",
+        "store_migrations",
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "checkpoint_migrations",
+    }
+
+    async def run():
+        async with database_resources(postgres_schema_url) as (pool, _store, _checkpointer):
+            async with pool.connection() as conn:
+                schema_cur = await conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = %s",
+                    (schema,),
+                )
+                schema_tables = {row["table_name"] for row in await schema_cur.fetchall()}
+
+                public_cur = await conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+                )
+                public_tables = {row["table_name"] for row in await public_cur.fetchall()}
+
+                idx_cur = await conn.execute(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                    (schema,),
+                )
+                schema_indexes = {row["indexname"] for row in await idx_cur.fetchall()}
+
+        assert expected_tables.issubset(schema_tables)
+        assert "store_prefix_idx" in schema_indexes
+        assert expected_tables.isdisjoint(public_tables)
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_readyz_with_real_fastapi_lifespan_and_postgres(postgres_schema_url, monkeypatch):
+    """Verify FastAPI lifespan opens a real AsyncConnectionPool, /readyz passes, and shutdown closes it."""
+    fieldsat = asyncio.run(load_fake_fieldsat())
+    captured: dict[str, object] = {}
+
+    async def fake_load_fieldsat(_url: str):
+        return fieldsat
+
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None):
+        captured["checkpointer"] = checkpointer
+        captured["store"] = store
+        return SimpleNamespace(tag="real-pg-chat-service")
+
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            openai_api_key="test-key",
+            pinecone_api_key="test-key",
+            database_url=postgres_schema_url,
+        ),
+    )
+    monkeypatch.setattr(main, "load_fieldsat", fake_load_fieldsat)
+    monkeypatch.setattr(main, "build_chat_service", fake_build_chat_service)
+
+    with TestClient(main.app) as client:
+        live_pool = main.app.state.database_pool
+        assert isinstance(live_pool, AsyncConnectionPool)
+        assert live_pool.closed is False
+        assert captured["store"] is main.app.state.store
+        assert captured["checkpointer"] is main.app.state.checkpointer
+
+        health_res = client.get("/health")
+        ready_res = client.get("/readyz")
+        assert health_res.status_code == 200
+        assert health_res.json() == {"status": "ok"}
+        assert ready_res.status_code == 200
+        assert ready_res.json() == {"status": "ok"}
+
+    assert live_pool.closed is True
+    assert main.app.state.database_pool is None
+    assert main.app.state.store is None
+    assert main.app.state.checkpointer is None
+
+    post_shutdown_client = TestClient(main.app)
+    assert post_shutdown_client.get("/readyz").status_code == 503
+    assert post_shutdown_client.get("/readyz").json() == {"detail": "Database is not ready."}
+    assert post_shutdown_client.get("/health").status_code == 200
+    assert post_shutdown_client.get("/health").json() == {"status": "ok"}
