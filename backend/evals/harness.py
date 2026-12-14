@@ -16,6 +16,7 @@ from langgraph.store.memory import InMemoryStore
 from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
+from agrivibe.agents.market import MarketSpecialist
 from agrivibe.agents.orchestrator import build_orchestrator
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.config import Settings
@@ -26,10 +27,12 @@ from agrivibe.core.guardrails import (
     specialist_guardrails,
 )
 from agrivibe.core.llm import create_chat_model
+from agrivibe.core.mcp import load_market
 from agrivibe.service.chatting import ChatService
-from tests.fakes import FakeVectorStore, load_fake_fieldsat
+from tests.fakes import FakeVectorStore, fake_market, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
+MARKET_OFF = "http://127.0.0.1:9/mcp"  # nothing listens there: the market server is "stopped"
 MAX_STEPS = 10  # orchestrator tool calls in one turn
 
 
@@ -52,8 +55,11 @@ def load_items(subset: str) -> list[Item]:
     return [i for i in items if subset in i.tags or i.id == subset]
 
 
-async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
-    """The production agent graph with the real model and production guardrails, in the frozen world."""
+async def build_service(settings: Settings, use_pinecone: bool, market_off: bool = False) -> ChatService:
+    """The production agent graph with the real model and production guardrails, in the frozen world.
+
+    market_off: build it with the market server unreachable, for the items tagged market-off.
+    """
     model = create_chat_model(settings)
     fieldsat = await load_fake_fieldsat()
     if use_pinecone:
@@ -63,6 +69,8 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
     else:
         vector_store = FakeVectorStore()
     guards = specialist_guardrails(settings)
+    market_server = MARKET_OFF if market_off else fake_market()
+    market = MarketSpecialist(model, market_server, await load_market(market_server), guards)
     moderate = (openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
                 if settings.moderation else None)
     orchestrator = build_orchestrator(
@@ -75,6 +83,7 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate),
+        market=market,
     )
     return ChatService(orchestrator)
 

@@ -9,7 +9,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.vectorstores import InMemoryVectorStore
 from pydantic import Field
 
-from agrivibe.core.mcp import FieldSat, load_fieldsat
+from agrivibe.core.mcp import FieldSat, Market, load_fieldsat, load_market
 
 
 class FakeVectorStore(InMemoryVectorStore):
@@ -163,3 +163,52 @@ def fake_fieldsat() -> FastMCP:
 async def load_fake_fieldsat() -> FieldSat:
     """The fake server's tools and instructions, read by the app's own load_fieldsat."""
     return await load_fieldsat(fake_fieldsat())
+
+
+# Case 1: the same made-up prices as market-mcp/src/market_mcp/prices.json (LKR per kg, farm-gate).
+MARKET_NOTE = "MADE-UP DATA for the AgriVibe exercise. Not real market prices."
+MARKET_WEEKS = ["2026-W45", "2026-W46", "2026-W47", "2026-W48", "2026-W49", "2026-W50"]
+MARKET_PRICES = {"Nadu": [112, 114, 113, 116, 118, 121], "Samba": [120, 121, 123, 122, 125, 127]}
+GUARANTEED_PRICES = {"Nadu": 120, "Samba": 125}
+
+
+def fake_market() -> FastMCP:
+    """A stand-in for market-mcp: the same two tools and the same made-up numbers, in memory.
+
+    The backend never imports market-mcp's code (it is another service), so the frozen world
+    for tests and evals keeps its own copy of the twelve rows.
+    """
+    mcp = FastMCP(
+        "Market (test)",
+        instructions="Made-up prices in LKR per kg. For 'last week' use week='previous'; for 'now' use 'latest'.",
+    )
+
+    def variety_name(variety: str) -> str:
+        for name in MARKET_PRICES:
+            if name.lower() == variety.strip().lower():
+                return name
+        raise ToolError(f"No prices for variety '{variety}'. Known varieties: Nadu, Samba.")
+
+    @mcp.tool
+    def get_market_price(variety: str, week: str = "latest") -> dict:
+        """The farm-gate price of one paddy variety in one week: 'latest', 'previous', or an ISO week."""
+        name = variety_name(variety)
+        index = {"latest": 5, "previous": 4}.get(week, MARKET_WEEKS.index(week) if week in MARKET_WEEKS else None)
+        if index is None:
+            raise ToolError(f"No price for {week}. Weeks in the data: {', '.join(MARKET_WEEKS)}.")
+        return {"variety": name, "week": MARKET_WEEKS[index], "price": MARKET_PRICES[name][index],
+                "unit": "LKR per kg", "note": MARKET_NOTE}
+
+    @mcp.tool
+    def get_guaranteed_price(variety: str) -> dict:
+        """The government's guaranteed purchase price for one paddy variety."""
+        name = variety_name(variety)
+        return {"variety": name, "guaranteed_price": GUARANTEED_PRICES[name], "unit": "LKR per kg",
+                "note": MARKET_NOTE}
+
+    return mcp
+
+
+async def load_fake_market() -> Market | None:
+    """The fake market's tools and instructions, read by the app's own load_market."""
+    return await load_market(fake_market())

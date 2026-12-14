@@ -1,0 +1,26 @@
+name: Market MCP
+
+on:
+  pull_request:
+    paths: ["market-mcp/**", ".github/workflows/market-mcp.yml"]
+  push:
+    branches: [main]
+    paths: ["market-mcp/**", ".github/workflows/market-mcp.yml"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: market-mcp
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+      - run: uv sync --locked
+      # The tests live in src/market_mcp/tests (pyproject's testpaths), so src covers them.
+      - run: uvx ruff check src
+      - run: uv run pytest

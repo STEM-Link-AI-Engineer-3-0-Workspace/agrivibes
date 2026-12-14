@@ -7,14 +7,17 @@ from langgraph.store.memory import InMemoryStore
 from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
+from agrivibe.agents.market import MarketSpecialist
 from agrivibe.agents.orchestrator import build_orchestrator
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.core.guardrails import advisory_guardrails, orchestrator_guardrails, specialist_guardrails
+from agrivibe.core.mcp import load_market
 from agrivibe.dependencies import get_chat_service
 from agrivibe.main import app
 from agrivibe.service.chatting import ChatService
 from tests.conftest import upload
 from tests.fakes import ScriptedChatModel, load_fake_fieldsat
+from tests.test_market import ASK_PRICE, NADU_LAST_WEEK, fake_market
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
 REQUIREMENTS = {"field_id": MINNERIYA, "crop": "paddy", "problem": "is the field stressed", "timeframe": "now"}
@@ -268,3 +271,80 @@ def test_a_decision_ends_with_the_advisory_agent(client, vector_store):
     assert "weather:\n46 mm of rain expected in 48 hours.\nData: {" in sent
     assert '"heavy_rain_expected": true' in sent
     assert f"knowledge:\nDo not spray before rain. [{passage}]" in sent
+    
+
+
+# ---- Through POST /chat: the orchestrator routes to the Market Agent (1.3) ----
+
+SELL = {"field_id": MINNERIYA, "crop": "paddy", "problem": "sell now or wait", "timeframe": "two weeks"}
+
+
+def use_market_orchestrator(vector_store, market_server, **replies):
+    """The real agents with scripted models, plus a Market specialist on a fake market server."""
+    names = ["orchestrator", "weather", "farm_context", "knowledge", "advisory", "market"]
+    models = {name: ScriptedChatModel(replies=list(replies.get(name, []))) for name in names}
+    fieldsat = asyncio.run(load_fake_fieldsat())
+    market = asyncio.run(load_market(market_server))
+    agent = build_orchestrator(
+        models["orchestrator"],
+        fieldsat,
+        build_weather_agent(models["weather"], fieldsat),
+        build_farm_context_agent(models["farm_context"], fieldsat),
+        build_fieldoracle_agent(models["knowledge"], vector_store),
+        build_advisory_agent(models["advisory"]),
+        checkpointer=InMemorySaver(),
+        store=InMemoryStore(),
+        market=MarketSpecialist(models["market"], market_server, market),
+    )
+    app.dependency_overrides[get_chat_service] = lambda: ChatService(agent)
+    return models
+
+
+def test_price_question_goes_to_the_market_agent_only(client, vector_store):
+    use_market_orchestrator(
+        vector_store, fake_market(),
+        orchestrator=[calls(("ask_market_agent", {"question": "Nadu price last week"})),
+                      AIMessage(content="Nadu was 118 LKR per kg in 2026-W49 (made-up data).")],
+        market=[ASK_PRICE, AIMessage(content="Nadu: 118 LKR per kg in 2026-W49 (made up).")],
+    )
+
+    body = chat(client, "What was the price of Nadu rice last week?")
+
+    assert body["tools_called"] == ["ask_market_agent"]
+    assert body["findings"]["market"]["data"] == {"replies": [NADU_LAST_WEEK]}
+
+
+def test_market_server_off_says_prices_are_unavailable(client, vector_store):
+    models = use_market_orchestrator(
+        vector_store, "http://127.0.0.1:9/mcp",  # nothing listens there
+        orchestrator=[calls(("ask_market_agent", {"question": "Nadu price last week"})),
+                      AIMessage(content="Price information is unavailable right now.")],
+    )
+
+    body = chat(client, "What was the price of Nadu rice last week?")
+
+    assert body["findings"]["market"]["data"] == {}
+    assert "unavailable" in body["findings"]["market"]["summary"]
+    assert models["market"].calls == 0  # the Market Agent's model never ran
+
+
+def test_sell_or_wait_uses_market_and_weather_then_advisory(client, vector_store):
+    models = use_market_orchestrator(
+        vector_store, fake_market(),
+        orchestrator=[
+            calls(("save_requirements", SELL)),
+            calls(("ask_market_agent", {"question": "Nadu price now and guaranteed price"}),
+                  ("ask_weather_agent", {"task": "Rain in the next 48 hours"})),
+            calls(("ask_advisory_agent", {"decision": "Should the farmer sell now or wait two weeks?"})),
+        ],
+        market=[ASK_PRICE, AIMessage(content="Nadu: 118 LKR per kg in 2026-W49 (made up).")],
+        weather=[calls(("get_weather_context", {"field_id": MINNERIYA})), AIMessage(content="46 mm forecast.")],
+        advisory=[AIMessage(content="Wait. Prices are rising (market) and heavy rain is coming (weather).")],
+    )
+
+    body = chat(client, "Should I sell my harvest now or wait two weeks? My field is Minneriya.")
+
+    assert body["tools_called"] == ["save_requirements", "ask_market_agent", "ask_weather_agent", "ask_advisory_agent"]
+    assert set(body["findings"]) == {"market", "weather"}
+    advisory_input = models["advisory"].received[0][-1].text  # what the Advisory Agent was sent
+    assert "market:" in advisory_input and "118" in advisory_input

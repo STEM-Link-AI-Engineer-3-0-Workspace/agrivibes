@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "market-mcp"
+version = "0.1.0"
+description = "Made-up paddy market prices for AgriVibe, served over MCP with FastMCP"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+  "fastmcp>=4.1,<4.2",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8,<10",
+  "pytest-asyncio>=1,<2",
+  "ruff>=0.12,<1",
+  "uvicorn>=0.35,<1",
+  "fastmcp>=4.1,<4.2",
+  "mcp>=2.2,<3",
+  "pydantic>=2.11,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/market_mcp"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+asyncio_mode = "auto"
+testpaths = ["src/market_mcp/tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

@@ -77,7 +77,9 @@ def save_requirements(
     })
 
 
-def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent) -> list[BaseTool]:
+def make_specialist_tools(
+    weather_agent, farm_context_agent, knowledge_agent, advisory_agent, market=None
+) -> list[BaseTool]:
     """Wraps each specialist agent as a tool for the orchestrator.
 
     The docstrings below are what the orchestrator reads when it decides whom to call.
@@ -89,9 +91,11 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
         farm_context_agent: Built by build_farm_context_agent.
         knowledge_agent: Built by build_fieldoracle_agent, without a checkpointer.
         advisory_agent: Built by build_advisory_agent.
+        market: A MarketSpecialist (Case 1), or None to leave the Market Agent out.
 
     Returns:
-        ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent and ask_advisory_agent.
+        ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent and ask_advisory_agent,
+        then ask_market_agent when a market specialist is given.
     """
 
     async def ask_fieldsat_agent(agent, name: str, task: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]):
@@ -188,4 +192,21 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             logger.exception("%s failed", advisory_agent.name)
             return failed(error)["summary"]
 
-    return [ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent, ask_advisory_agent]
+    # Case 1: the fifth specialist. MarketSpecialist.ask never raises, so no try/except is needed here.
+    @tool(parse_docstring=True)
+    async def ask_market_agent(question: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]) -> Command:
+        """Ask the Market Agent for paddy market prices: one variety's farm-gate price in a week, and the government's guaranteed price.
+
+        Use it for price questions and for decisions about selling the harvest. It reports prices; it does not advise.
+
+        Args:
+            question: A complete question, for example "Nadu price last week and its guaranteed price".
+        """
+        # When the server is down, the finding says prices are unavailable and its data is empty.
+        finding = await market.ask(brief(question, runtime.state.get("requirements")))
+        return save_finding("market", finding, runtime)
+
+    tools = [ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent, ask_advisory_agent]
+    if market is not None:
+        tools.append(ask_market_agent)  # only offered when a Market specialist was built
+    return tools

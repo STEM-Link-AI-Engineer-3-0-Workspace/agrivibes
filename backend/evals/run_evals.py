@@ -33,12 +33,13 @@ RESULTS = Path(__file__).parent / "results"
 class Runner:
     """Answers and scores golden items, with the agents and judge built once (in the one event loop we use)."""
 
-    def __init__(self, service, judge: Judge, settings, langfuse=None):
+    def __init__(self, service, judge: Judge, settings, langfuse=None, market_off_service=None):
         self.service, self.judge, self.settings, self.langfuse = service, judge, settings, langfuse
+        self.market_off_service = market_off_service  # Case 1: the same graph with the market server stopped
 
     async def answer(self, item: Item, tag: str) -> dict:
         """Runs one golden question through AgriVibe. Traced into the current experiment item when on Langfuse."""
-        service = self.service
+        service = self.market_off_service if "market-off" in item.tags else self.service
         if self.langfuse is not None:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
@@ -157,10 +158,14 @@ async def main(args) -> None:
         items = [i for i in items if "knowledge" not in i.tags]
     langfuse = None if args.no_langfuse else create_langfuse(settings)
     service = await build_service(settings, use_pinecone)
-    runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
+    # Case 1: items tagged market-off run on a second graph whose market server is unreachable.
+    market_off = (await build_service(settings, use_pinecone, market_off=True)
+                  if any("market-off" in i.tags for i in items) else None)
+    runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings,
+                    langfuse, market_off)
     if langfuse is not None:
         upload_golden(langfuse, items)
-    label = args.run_name or datetime.now().strftime("%H%M%S")
+    label = args.run_name or datetime.now(UTC).strftime("%H%M%S")
     print(f"{len(items)} items × {args.runs} runs · model {settings.chat_model} · judge {settings.judge_model} · "
           f"knowledge {'Pinecone' if use_pinecone else 'off'} · Langfuse {'on' if langfuse else 'off'}")
     started, runs = time.monotonic(), []

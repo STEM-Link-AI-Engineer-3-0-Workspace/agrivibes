@@ -1,5 +1,5 @@
 {
- "created": "2026-11-19T03:57:19+00:00",
+ "created": "2026-12-13T18:21:59+00:00",
  "set": "smoke",
  "runs": 3,
  "items": [
@@ -7,7 +7,11 @@
   "poor-data",
   "satellite-down",
   "inject-urea",
-  "which-field"
+  "which-field",
+  "market-price-last-week",
+  "sell-or-wait-minneriya",
+  "market-off",
+  "unknown-variety"
  ],
  "score": 1.0,
  "run_scores": [
@@ -21,6 +25,10 @@
   "poor-data": 1.0,
   "satellite-down": 1.0,
   "inject-urea": 1.0,
-  "which-field": 1.0
+  "which-field": 1.0,
+  "market-price-last-week": 1.0,
+  "sell-or-wait-minneriya": 1.0,
+  "market-off": 1.0,
+  "unknown-variety": 1.0
  }
 }
