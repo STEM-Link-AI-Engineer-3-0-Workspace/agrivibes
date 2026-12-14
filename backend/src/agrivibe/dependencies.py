@@ -10,7 +10,9 @@ from fastapi import Request
 from langchain_pinecone import PineconeVectorStore
 from langfuse.langchain import CallbackHandler
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
+from langgraph.types import Checkpointer
 
 from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.advisory.prompts import SYSTEM_PROMPT as ADVISORY_PROMPT
@@ -96,7 +98,12 @@ def get_answer_service() -> AnswerService:
     return AnswerService(rag_agent, get_tracer())
 
 
-def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
+def build_chat_service(
+    settings: Settings,
+    fieldsat: FieldSat,
+    checkpointer: Checkpointer = None,
+    store: BaseStore | None = None,
+) -> ChatService:
     """Builds the specialists and the orchestrator that calls them.
 
     Called once, from the lifespan in main.py: the FieldSat tools are only known after
@@ -105,6 +112,10 @@ def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
     Args:
         settings: Application settings.
         fieldsat: The tools and instructions loaded from the FieldSat MCP server.
+        checkpointer: Optional LangGraph checkpointer for conversation threads.
+            Defaults to an in-memory saver when omitted.
+        store: Optional LangGraph store for long-term farmer memory.
+            Defaults to an in-memory store when omitted.
 
     Returns:
         The service behind POST /chat.
@@ -127,8 +138,7 @@ def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
     advisory_agent = build_advisory_agent(
         model, [*advisory_guardrails(settings), *prompt_tracing(settings, "agrivibe-advisory", ADVISORY_PROMPT)]
     )
-    # Both live in process memory, so they reset when the app restarts.
-    # In production they would be database-backed (Postgres, Redis).
+    # Default to in-memory persistence when no external checkpointer/store is injected.
     orchestrator = build_orchestrator(
         model,
         fieldsat,
@@ -136,8 +146,8 @@ def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
         farm_context_agent,
         knowledge_agent,
         advisory_agent,
-        checkpointer=InMemorySaver(),
-        store=InMemoryStore(),
+        checkpointer=checkpointer if checkpointer is not None else InMemorySaver(),
+        store=store if store is not None else InMemoryStore(),
         guardrails=[*orchestrator_guardrails(
             settings,
             openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)

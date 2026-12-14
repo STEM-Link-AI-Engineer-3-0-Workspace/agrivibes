@@ -59,7 +59,7 @@ class AgriVibeState(AgentState):
 
 
 @dynamic_prompt
-def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
+async def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     """Adds the farmer's saved field, from the store, to the orchestrator's system prompt.
 
     This runs before every model call, so a new conversation already knows the field the
@@ -68,7 +68,7 @@ def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     prompt = request.system_prompt or ""
     store = request.runtime.store
     # Without a store (the orchestrator was built without one) there is nothing to remember.
-    saved = store.get(("farmers", request.runtime.context.user_id), "farm") if store else None
+    saved = await store.aget(("farmers", request.runtime.context.user_id), "farm") if store else None
     if saved is None:
         return prompt
     farm = saved.value

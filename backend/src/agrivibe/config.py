@@ -60,3 +60,6 @@ class Settings(BaseSettings):
 
     # Lesson 3: the LLM-as-judge used by evals/ and post-deployment evaluation. Pin it; change it on purpose.
     judge_model: str = "openai:gpt-5.6-luna"
+
+    # Optional PostgreSQL connection URL for persistent LangGraph storage.
+    database_url: SecretStr | None = None
