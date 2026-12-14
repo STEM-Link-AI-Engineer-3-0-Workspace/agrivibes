@@ -439,3 +439,158 @@ def test_farmer_memory_isolation_and_low_level_adelete(postgres_schema_url):
             assert "This farmer's saved field is SL-TEA-PEDRO (tea)." in model_c.received[1][0].text
 
     asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_conversation_checkpoint_restores_across_recreated_backend(postgres_schema_url):
+    """Real AsyncPostgresSaver persists conversation checkpoints across recreated backend resources."""
+
+    async def run():
+        primary_thread = f"thread-persist-{uuid4().hex[:8]}"
+        other_thread = f"thread-isolated-{uuid4().hex[:8]}"
+        expected_requirements = {
+            "field_id": "SL-PADDY-MINNERIYA",
+            "crop": "paddy",
+            "problem": "check stress",
+            "timeframe": "this week",
+        }
+        primary_config = {"configurable": {"thread_id": primary_thread}}
+        other_config = {"configurable": {"thread_id": other_thread}}
+
+        # Instance A: run Turn 1 on an explicit thread ID, verify checkpoint state, then close pool.
+        async with database_resources(postgres_schema_url) as (_pool_a, store_a, checkpointer_a):
+            service_a, _model_a = await _make_chat_service(
+                checkpointer_a,
+                store_a,
+                [
+                    _tool_call("save_requirements", expected_requirements, call_id="save-turn-1"),
+                    AIMessage(content="Turn 1 saved."),
+                ],
+            )
+            reply_1 = await service_a.chat(
+                "Is my Minneriya field stressed?",
+                user_id="farmer-a",
+                thread_id=primary_thread,
+            )
+            assert reply_1.thread_id == primary_thread
+            assert reply_1.tools_called == ["save_requirements"]
+            assert reply_1.requirements == expected_requirements
+
+            assert await checkpointer_a.aget_tuple(primary_config) is not None
+            state_a = await service_a.orchestrator.aget_state(primary_config)
+            assert state_a.values["requirements"] == expected_requirements
+            assert [m.text for m in state_a.values["messages"] if m.type == "human"] == [
+                "Is my Minneriya field stressed?"
+            ]
+            del service_a, _model_a
+
+        # Instance B: completely fresh database pool, checkpointer, store, graph, and ChatService.
+        async with database_resources(postgres_schema_url) as (_pool_b, store_b, checkpointer_b):
+            service_b, model_b = await _make_chat_service(
+                checkpointer_b,
+                store_b,
+                [
+                    AIMessage(content="Turn 2 reply."),
+                    AIMessage(content="Other thread reply."),
+                ],
+            )
+
+            # Before Turn 2: verify checkpoint tuple and restored state already exist from PostgreSQL.
+            assert await checkpointer_b.aget_tuple(primary_config) is not None
+            pre_state = await service_b.orchestrator.aget_state(primary_config)
+            assert pre_state.values["requirements"] == expected_requirements
+            assert [m.text for m in pre_state.values["messages"] if m.type == "human"] == [
+                "Is my Minneriya field stressed?"
+            ]
+            assert any(m.type == "ai" and m.text == "Turn 1 saved." for m in pre_state.values["messages"])
+
+            # Resume the exact same thread without re-calling save_requirements.
+            reply_2 = await service_b.chat(
+                "What should I do next?",
+                user_id="farmer-a",
+                thread_id=primary_thread,
+            )
+            assert reply_2.thread_id == primary_thread
+            assert reply_2.tools_called == []
+            assert reply_2.requirements == expected_requirements
+            assert reply_2.findings == {}
+
+            # Verify the LLM on Turn 2 actually received Turn 1's conversation history plus Turn 2.
+            turn_2_non_system = [
+                (m.type, m.text)
+                for m in model_b.received[0]
+                if m.type in {"human", "ai"} and m.text
+            ]
+            assert turn_2_non_system == [
+                ("human", "Is my Minneriya field stressed?"),
+                ("ai", "Turn 1 saved."),
+                ("human", "What should I do next?"),
+            ]
+
+            post_state = await service_b.orchestrator.aget_state(primary_config)
+            assert [m.text for m in post_state.values["messages"] if m.type == "human"] == [
+                "Is my Minneriya field stressed?",
+                "What should I do next?",
+            ]
+
+            # Verify a different thread does not inherit primary_thread's checkpoint state.
+            reply_other = await service_b.chat(
+                "Unrelated question",
+                user_id="farmer-a",
+                thread_id=other_thread,
+            )
+            assert reply_other.thread_id == other_thread
+            assert reply_other.requirements is None
+            other_model_texts = [m.text for m in model_b.received[1] if m.type in {"human", "ai"}]
+            assert "Is my Minneriya field stressed?" not in other_model_texts
+            assert "Turn 1 saved." not in other_model_texts
+            assert "What should I do next?" not in other_model_texts
+            other_state = await service_b.orchestrator.aget_state(other_config)
+            assert [m.text for m in other_state.values["messages"] if m.type == "human"] == [
+                "Unrelated question"
+            ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_low_level_adelete_thread_isolates_checkpoints(postgres_schema_url):
+    """Low-level AsyncPostgresSaver.adelete_thread() test (NOT a REST /threads API or ownership test)."""
+
+    async def run():
+        thread_a = f"thread-del-a-{uuid4().hex[:8]}"
+        thread_b = f"thread-del-b-{uuid4().hex[:8]}"
+        config_a = {"configurable": {"thread_id": thread_a}}
+        config_b = {"configurable": {"thread_id": thread_b}}
+
+        # Instance A: persist checkpoints for two distinct threads, then close pool.
+        async with database_resources(postgres_schema_url) as (_pool_a, store_a, checkpointer_a):
+            service_a, _model_a = await _make_chat_service(
+                checkpointer_a,
+                store_a,
+                [AIMessage(content="Reply A."), AIMessage(content="Reply B.")],
+            )
+            await service_a.chat("Thread A message.", user_id="farmer-a", thread_id=thread_a)
+            await service_a.chat("Thread B message.", user_id="farmer-b", thread_id=thread_b)
+            assert await checkpointer_a.aget_tuple(config_a) is not None
+            assert await checkpointer_a.aget_tuple(config_b) is not None
+            del service_a, _model_a
+
+        # Instance B: delete only thread_a at the Checkpointer layer, then close pool.
+        async with database_resources(postgres_schema_url) as (_pool_b, _store_b, checkpointer_b):
+            await checkpointer_b.adelete_thread(thread_a)
+
+        # Instance C: verify thread_a has no checkpoint while thread_b remains intact.
+        async with database_resources(postgres_schema_url) as (_pool_c, store_c, checkpointer_c):
+            assert await checkpointer_c.aget_tuple(config_a) is None
+            assert await checkpointer_c.aget_tuple(config_b) is not None
+
+            service_c, _model_c = await _make_chat_service(checkpointer_c, store_c, [])
+            state_a = await service_c.orchestrator.aget_state(config_a)
+            state_b = await service_c.orchestrator.aget_state(config_b)
+            assert state_a.values.get("messages", []) == []
+            assert [m.text for m in state_b.values["messages"] if m.type == "human"] == [
+                "Thread B message."
+            ]
+
+    asyncio.run(run())
