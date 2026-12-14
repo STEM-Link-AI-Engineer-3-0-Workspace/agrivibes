@@ -202,9 +202,17 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
     ]
 
 
-def specialist_guardrails(settings) -> list[AgentMiddleware]:
-    """Around the Weather and Farm Context agents' FieldSat calls. The error counter is always on."""
-    return ([ToolOutputFence()] if settings.guardrails else []) + [ToolErrorCounter()]
+# def specialist_guardrails(settings) -> list[AgentMiddleware]:
+#     """Around the Weather and Farm Context agents' FieldSat calls. The error counter is always on."""
+#     return ([ToolOutputFence()] if settings.guardrails else []) + [ToolErrorCounter()]
+def specialist_guardrails(settings, cache: AgentMiddleware | None = None) -> list[AgentMiddleware]:
+    """Around the Weather and Farm Context agents' FieldSat calls. The error counter is always on.
+
+    The tool cache, when there is one, goes first. The first middleware is the outermost, so the cache
+    stores what the fence already cleaned, and a cache hit skips the call without skipping any guardrail that
+    matters: the stored reply was checked when it was fetched.
+    """
+    return ([cache] if cache is not None else []) + ([ToolOutputFence()] if settings.guardrails else []) + [ToolErrorCounter()]
 
 
 def advisory_guardrails(settings) -> list[AgentMiddleware]:

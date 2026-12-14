@@ -43,12 +43,14 @@ class Runner:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
+        started = time.monotonic()
         reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
         return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+                "guardrails": reply.guardrails, "missing": reply.missing, "seconds": round(time.monotonic() - started, 1)}
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"])
+        # checks = deterministic_checks(item, output["answer"], output["tools"])
+        checks = deterministic_checks(item, output["answer"], output["tools"], output.get("missing"), output.get("seconds"))
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
             verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
@@ -59,7 +61,8 @@ class Runner:
 
 def item_result(item: Item, output: dict, checks: dict) -> dict:
     return {"pass": all(ok for ok, _ in checks.values()), "answer": output["answer"], "tools": output["tools"],
-            "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
+            "guardrails": output["guardrails"], "missing": output.get("missing"), "seconds": output.get("seconds"), "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
+            # "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
 
 
 def errored(item: Item, reason: str) -> dict:

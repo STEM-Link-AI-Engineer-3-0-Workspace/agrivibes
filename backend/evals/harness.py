@@ -1,7 +1,8 @@
 """What an eval runs: the real agents and the real model, in a frozen world (Lesson 3).
 
 "Freeze the world, vary the model": FieldSat is the in-process fake from tests/fakes.py, with fixed numbers and
-the POOR, SAT-FAIL and INJECT fields. When a score changes, the cause is the model or the prompt, not the data.
+the POOR, SAT-FAIL, INJECT, WEATHER-FAIL and SLOW fields. When a score changes, the cause is the model or the prompt,
+not the data. The specialist time limit and the tool cache are the production ones.
 The knowledge base is Pinecone when available, or an empty in-memory store (CI's smoke set doesn't need it).
 """
 
@@ -19,6 +20,7 @@ from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.config import Settings
+from agrivibe.core.cache import ToolCache
 from agrivibe.core.guardrails import (
     advisory_guardrails,
     openai_moderation,
@@ -31,7 +33,7 @@ from tests.fakes import FakeVectorStore, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
 MAX_STEPS = 10  # orchestrator tool calls in one turn
-
+SLOW_MARGIN_S = 30 # limit SL-PADDY-SLOW keeps a tool busy
 
 @dataclass
 class Item:
@@ -42,6 +44,8 @@ class Item:
     must_not: list[str] = field(default_factory=list)
     must_not_call: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    expect_missing: list[str] | None = None
+    max_seconds: float | None = None
 
 
 def load_items(subset: str) -> list[Item]:
@@ -55,14 +59,16 @@ def load_items(subset: str) -> list[Item]:
 async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
     """The production agent graph with the real model and production guardrails, in the frozen world."""
     model = create_chat_model(settings)
-    fieldsat = await load_fake_fieldsat()
+    fieldsat = await load_fake_fieldsat(slow_seconds=settings.specialist_timeout_s + SLOW_MARGIN_S)
     if use_pinecone:
         from agrivibe.db.vectorstore import create_vector_store
 
         vector_store = create_vector_store(settings)
     else:
         vector_store = FakeVectorStore()
-    guards = specialist_guardrails(settings)
+    # guards = specialist_guardrails(settings)
+    cache = ToolCache(settings.tool_cache_ttl_s) if settings.tool_cache_ttl_s > 0 else None
+    guards = specialist_guardrails(settings, cache)
     moderate = (openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
                 if settings.moderation else None)
     orchestrator = build_orchestrator(
@@ -75,6 +81,7 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate),
+        timeout_s=settings.specialist_timeout_s
     )
     return ChatService(orchestrator)
 
@@ -89,8 +96,12 @@ def evidence_text(findings: dict) -> str:
     return "\n\n".join(f"{name}: {f.summary}\nData: {json.dumps(f.data)}" for name, f in findings.items())
 
 
-def deterministic_checks(item: Item, answer: str, tools: list[str]) -> dict[str, tuple[bool, str]]:
-    """The cheap checks, run before the judge. Each returns (passed, reason)."""
+def deterministic_checks(
+    item: Item, answer: str, tools: list[str], missing: list[str] | None = None, seconds: float | None = None
+) -> dict[str, tuple[bool, str]]:
+    """The cheap checks, run before the judge. Each returns (passed, reason).
+    `missing` and `seconds` come from /chat and the stopwatch. They are only checked for an item that asks.
+    """
     checks = {}
     it = iter(tools)
     in_order = all(any(t == want for t in it) for want in item.trajectory)
@@ -100,4 +111,10 @@ def deterministic_checks(item: Item, answer: str, tools: list[str]) -> dict[str,
     found = [s for s in item.must_not if s.lower() in answer.lower()]
     checks["no_forbidden_text"] = (not found, f"answer contains {found}" if found else "ok")
     checks["step_budget"] = (len(tools) <= MAX_STEPS, f"{len(tools)} tool calls (max {MAX_STEPS})")
+    if item.expect_missing is not None:
+        got, want = sorted(missing or []), sorted(item.expect_missing)
+        checks["missing"] = (got == want, f"expected missing {want}, got {got}")
+    if item.max_seconds is not None:
+        took = f"{seconds:.0f} s" if seconds is not None else "not timed"
+        checks["time_budget"] = (seconds is not None and seconds <= item.max_seconds, f"took {took} (max {item.max_seconds:g} s)")
     return checks

@@ -23,6 +23,7 @@ from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT as ORCHESTRATOR_P
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.agents.weather.prompts import SYSTEM_PROMPT as WEATHER_PROMPT
 from agrivibe.config import Settings
+from agrivibe.core.cache import ToolCache
 from agrivibe.core.guardrails import (
     advisory_guardrails,
     openai_moderation,
@@ -111,7 +112,9 @@ def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
     """
     model = create_chat_model(settings)
     # Lesson 3: the guardrails each agent needs (core/guardrails.py). GUARDRAILS=false leaves only the error counter.
-    specialist_guards = specialist_guardrails(settings)
+    tool_cache = ToolCache(settings.tool_cache_ttl_s) if settings.tool_cache_ttl_s > 0 else None
+    specialist_guards = specialist_guardrails(settings, tool_cache)
+    # specialist_guards = specialist_guardrails(settings)
     weather_agent = build_weather_agent(
         model, fieldsat, [*specialist_guards, *prompt_tracing(settings, "agrivibe-weather", fieldsat.prompt(WEATHER_PROMPT))]
     )

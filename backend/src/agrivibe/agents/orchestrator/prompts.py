@@ -22,7 +22,6 @@ own. Its answer goes straight to the farmer, so call it only once the evidence i
 Call specialists that do not depend on each other in the same turn, so they run in parallel.
 
 Reply in short, plain sentences a farmer can follow. Keep the knowledge agent's citations in \
-brackets. If a specialist failed, did not answer in time or found nothing, say which information
-is missing and what the farmer can do, for example ask again in a moment. Never fill the gap with
-a guess. Do not call a specialist a second time in the same turn when it reported that it did not 
-answer in time: a second try would take as long. Go on with the evidence you have."""
+brackets. When a specialist agent did not answer in time, clearly explain which information is missing. \
+Do not ask a specialist again for the second time in the same turn when it reported that it did not \
+answer in time: a second try would take as long. Go on with the evidence you have. Do not invent missing information or make unsupported recommendations."""

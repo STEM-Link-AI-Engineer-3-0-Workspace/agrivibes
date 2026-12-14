@@ -576,3 +576,36 @@ For the multi-agent chat, call `POST /chat` instead:
 - `tools_called` render as live chips: one per specialist the orchestrator asked.
 - `findings` render as the evidence panel, one card per specialist: the `summary` as text,
   and `data` for the numbers and badges (rain in mm, NDVI change, data quality).
+
+## Extension Sprint · Case 2: slow and broken tools
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `SPECIALIST_TIMEOUT_S` | `30` | The longest one specialist (Weather, Farm Context, Knowledge, Advisory) may take. Above 0, at most 120. After that the orchestrator carries on without it. |
+| `TOOL_CACHE_TTL_S` | `300` | How long a FieldSat reply is reused, keyed by tool name, inputs and the field. `0` switches the cache off. Failed calls are never cached. |
+
+An invalid value stops the app at startup with a message that names the setting.
+
+**What `/chat` returns.** `missing` lists the specialists that failed or timed out, sorted by name
+(`weather`, `farm_context`, `knowledge`, `advisory`), and is empty when every specialist that was asked
+did its work. A knowledge search that finds nothing is not a failure, so it is not listed. The guardrail
+events `specialist_timeout` and `tool_cache_hit` appear in `guardrails` and as Langfuse scores.
+
+**The limit applies to the Advisory Agent too.** Set it too low and the recommendation itself times out. Pick a
+value above the slowest healthy specialist you see in Langfuse.
+
+**Try it locally.** Run FieldSat in demo mode and ask a decision question about `SL-PADDY-SLOW`:
+
+```bash
+cd fieldsat && uv run fieldsat --demo --transport http --port 8001
+cd backend && SPECIALIST_TIMEOUT_S=8 uv run fastapi dev
+```
+
+The answer arrives in about 8 to 10 seconds, not 20, and `missing` names the specialists that ran out of time.
+
+**Test it.**
+
+```bash
+uv run pytest tests/test_timeouts.py tests/test_missing.py tests/test_tool_cache.py tests/test_eval_checks.py
+SPECIALIST_TIMEOUT_S=8 uv run python -m evals.run_evals --set case2 --runs 3   # needs OPENAI_API_KEY
+```

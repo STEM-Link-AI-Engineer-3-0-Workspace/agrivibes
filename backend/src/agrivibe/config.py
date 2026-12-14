@@ -62,3 +62,4 @@ class Settings(BaseSettings):
     judge_model: str = "openai:gpt-5.6-luna"
 
     specialist_timeout_s: float = Field(default=30, gt=0, le=120)
+    tool_cache_ttl_s: int = Field(default=300, ge=0, le=3600)

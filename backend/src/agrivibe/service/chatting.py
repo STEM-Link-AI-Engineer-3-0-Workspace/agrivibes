@@ -26,24 +26,24 @@ def tools_called(messages: list[BaseMessage]) -> list[str]:
     """
     return [call["name"] for message in messages if isinstance(message, AIMessage) for call in message.tool_calls]
 
-def missing_specialists(
-    findings: dict,
-    events: list[tuple[str, str]]
-) -> list[str]:
+def missing_specialists(findings: dict, events: list[tuple[str, str]]) -> list[str]:
+    """Names the specialists that were asked but gave the farmer no evidence.
 
-    names = {
-        name
-        for name, finding in findings.items()
-        if not finding["data"]
-    }
+    A specialist that failed, timed out or could not run leaves a finding with empty data. That one
+    rule covers them all, so a new kind of failure needs no change here. A specialist that searched and
+    found nothing (knowledge: "not covered") still has data, so it is not missing.
 
-    names |= {
-        detail
-        for name, detail in events
-        if name in ADVISORY_FAILURES
-        and detail == "advisory"
-    }
+    The Advisory Agent has no finding: its answer is the reply. Its failures are events instead.
 
+    Args:
+        findings: The turn's findings, by specialist name.
+        events: The turn's guardrail events, as (name, detail) pairs.
+
+    Returns:
+        The names, sorted, so the same failure always reads the same.
+    """
+    names = {name for name, finding in findings.items() if not finding["data"]}
+    names |= {detail for name, detail in events if name in ADVISORY_FAILURES and detail == "advisory"}
     return sorted(names)
 
 class ChatService:

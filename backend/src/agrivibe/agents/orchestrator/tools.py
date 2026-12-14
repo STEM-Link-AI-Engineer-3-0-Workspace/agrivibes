@@ -10,13 +10,13 @@ import json
 import logging
 import asyncio
 
-from backend.src.agrivibe.core.guardrails import record
 from langchain.messages import ToolMessage
 from langchain.tools import BaseTool, ToolRuntime, tool
 from langgraph.types import Command
 
 from agrivibe.agents.fieldsat import FieldContext
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
+from agrivibe.core.guardrails import record
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +99,7 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
         farm_context_agent: Built by build_farm_context_agent.
         knowledge_agent: Built by build_fieldoracle_agent, without a checkpointer.
         advisory_agent: Built by build_advisory_agent.
+        timeout_s: The longest one specialist may take, in seconds. None means no limit. When a specialist runs out of time its finding is empty and says so, like any other failure.
 
     Returns:
         ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent and ask_advisory_agent.
@@ -126,8 +127,8 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             finding = Finding(summary=report.summary, data=report.data or {})
         except TimeoutError:
             logger.warning("%s timed out after %ss", agent.name, timeout_s)
-            record("specialist_timeout", name)
-            finding = timed_out(name, timeout_s)
+            record("specialist_timeout", agent.name)
+            finding = timed_out(agent.name, timeout_s)
         except Exception as error:
             logger.exception("%s failed", agent.name)
             finding = failed(error)
@@ -186,9 +187,9 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
                 data={"found": answer.found, "citations": citations},
             )
         except TimeoutError:
-            logger.warning("%s timed out after %ss", knowledge_agent, timeout_s)
-            record("specialist_timeout", knowledge_agent)
-            finding = timed_out(knowledge_agent, timeout_s)
+            logger.warning("%s timed out after %ss", knowledge_agent.name, timeout_s)
+            record("specialist_timeout", knowledge_agent.name)
+            finding = timed_out(knowledge_agent.name, timeout_s)
         except Exception as error:
             logger.exception("%s failed", knowledge_agent.name)
             finding = failed(error)
@@ -222,9 +223,9 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             )
             return result["messages"][-1].text
         except TimeoutError:
-            logger.warning("%s timed out after %ss", advisory_agent, timeout_s)
-            record("specialist_timeout", advisory_agent)
-            findings = Finding(summary="I could not put a recommendation together in time. Please try again later.", data={})
+            logger.warning("%s timed out after %ss", advisory_agent.name, timeout_s)
+            record("specialist_timeout", "advisory")
+            return "I could not put a recommendation together in time. Please try again later."
         except Exception as error:
             logger.exception("%s failed", advisory_agent.name)
             record("specialist_failed", "advisory")

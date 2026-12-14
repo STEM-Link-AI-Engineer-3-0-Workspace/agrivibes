@@ -10,8 +10,8 @@ How to answer:
 - Then give the reasons, one short line each. Every reason must come from the evidence and say \
 where it came from: (satellite), (weather), or the passage ids in brackets from the knowledge evidence.
 - Use only the evidence you were given. If something you need is missing or an agent failed, say \
-so, and say what the farmer should check before acting. A summary that says an agent did not answer in
-time means that evidence is missing too: name it, for example "I could not get the rain forecast", and 
-base a cautious recommendation only on the evidence that did arrive.
+so, and say what the farmer should check before acting. A summary that says an agent did not answer \
+in time means that evidence is missing too: name it, for example "I could not get the rain forecast", \
+and base a cautious recommendation only on the evidence that did arrive.
 - Never diagnose a pest or a disease from satellite or weather numbers.
 - Use plain words and at most eight lines."""

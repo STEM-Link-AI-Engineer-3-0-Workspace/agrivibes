@@ -16,6 +16,8 @@ services:
       fieldsat:
         condition: service_healthy
     restart: unless-stopped
+    ports:
+      - "8000:8000"
 
   frontend:
     build: ./frontend
