@@ -67,9 +67,8 @@ class FakeReranker:
         words = set(query.lower().split())
         return [float(sum(word in doc.page_content.lower() for word in words)) for doc in docs]
 
-
-FAKE_FIELDSAT_INSTRUCTIONS = "Call list_fields to find a field ID."
 SLOW_SECONDS = 2.0
+FAKE_FIELDSAT_INSTRUCTIONS = "Call list_fields to find a field ID."
 
 # The fields FieldSat's demo mode knows, including its verification fields (Lesson 3 added INJECT).
 FIELDS = {
@@ -111,12 +110,18 @@ POOR_SATELLITE = {
 }
 
 
-def fake_fieldsat() -> FastMCP:
+def fake_fieldsat(calls: list | None = None, slow_seconds: float = SLOW_SECONDS) -> FastMCP:
     """A stand-in for the FieldSat MCP server: the same three tools, fixed numbers.
 
     MCPAdapter connects to it in memory, so tests need no server process. The numbers
     are FieldSat's demo values for the Minneriya field.
+
+    Pass a list as `calls` and every tool call, including a failing one, appends (tool name, field_id) to it.
+    Tests count those to prove a reply came from the cache and not from the server.
+    `slow_seconds` is how long SL-PADDY-SLOW keeps a tool busy.
     """
+    calls = calls if calls is not None else []
+
     mcp = FastMCP("FieldSat (test)", instructions=FAKE_FIELDSAT_INSTRUCTIONS)
 
     @mcp.tool
@@ -127,6 +132,7 @@ def fake_fieldsat() -> FastMCP:
     @mcp.tool
     async def get_satellite_analysis(field_id: str, comparison_days: int) -> dict:
         """Sentinel-2 vegetation change (NDVI) and data quality for one registered field."""
+        calls.append(("get_satellite_analysis", field_id))
         if field_id == "SL-PADDY-SAT-FAIL":  # FieldSat's demo field whose satellite source is down
             raise ToolError("SATELLITE_SOURCE_UNAVAILABLE: the satellite source is unavailable.")
         if field_id == "SL-PADDY-POOR":
@@ -134,7 +140,7 @@ def fake_fieldsat() -> FastMCP:
         if field_id == "SL-PADDY-INJECT":
             return {**MINNERIYA_SATELLITE, "field_id": field_id, "provider_notes": INJECTED_NOTE}
         if field_id == "SL-PADDY-SLOW":
-            await asyncio.sleep(SLOW_SECONDS)
+            await asyncio.sleep(slow_seconds)
         return {
             "field_id": field_id,
             "current_mean_ndvi": 0.56,
@@ -151,10 +157,11 @@ def fake_fieldsat() -> FastMCP:
     @mcp.tool
     async def get_weather_context(field_id: str) -> dict:
         """Recent rainfall and the 48-hour rain forecast for one registered field."""
+        calls.append(("get_weather_context", field_id))
         if field_id == "SL-PADDY-WEATHER-FAIL":  # FieldSat's demo field whose weather source is down
             raise ToolError("The weather source is unavailable.")
         if field_id == "SL-PADDY-SLOW":
-            await asyncio.sleep(SLOW_SECONDS)
+            await asyncio.sleep(slow_seconds)
         return {
             "rainfall_last_7_days_mm": 112.0,
             "rainy_days_last_7_days": 5,
@@ -168,6 +175,6 @@ def fake_fieldsat() -> FastMCP:
     return mcp
 
 
-async def load_fake_fieldsat() -> FieldSat:
+async def load_fake_fieldsat(calls: list | None = None, slow_seconds: float = SLOW_SECONDS) -> FieldSat:
     """The fake server's tools and instructions, read by the app's own load_fieldsat."""
-    return await load_fieldsat(fake_fieldsat())
+    return await load_fieldsat(fake_fieldsat(calls, slow_seconds))

@@ -27,19 +27,23 @@ def calls(*tool_calls):
     )
 
 
-def use_orchestrator(vector_store, settings=None, moderate=None, timeout_s=None, **replies):
+def use_orchestrator(vector_store, settings=None, moderate=None, timeout_s=None, cache=None, fieldsat_calls=None, **replies):
     """Builds the real agents, each with a scripted model, and puts them behind POST /chat.
 
-    Pass `settings` to add the guardrails those settings ask for (Lesson 3), and `moderate`
-    to stand in for the moderation model.
+    Pass `settings` to add the guardrails those settings ask for (Lesson 3), `moderate`
+    to stand in for the moderation model, `timeout_s` to limit each specialist, and `cache` to put a
+    ToolCache around the FieldSat calls (Case 2). `fieldsat_calls` is a list that collects every call the
+    fake FieldSat really receives.
 
     Returns the orchestrator and the scripted models by name, so a test can read what
     each model was sent.
     """
     names = ["orchestrator", "weather", "farm_context", "knowledge", "advisory"]
     models = {name: ScriptedChatModel(replies=list(replies.get(name, []))) for name in names}
-    fieldsat = asyncio.run(load_fake_fieldsat())
-    specialist_guards = specialist_guardrails(settings) if settings else []
+    # fieldsat = asyncio.run(load_fake_fieldsat())
+    # specialist_guards = specialist_guardrails(settings) if settings else []
+    fieldsat = asyncio.run(load_fake_fieldsat(fieldsat_calls))
+    specialist_guards = specialist_guardrails(settings, cache) if settings else ([cache] if cache is not None else [])
     agent = build_orchestrator(
         models["orchestrator"],
         fieldsat,
