@@ -32,6 +32,9 @@ entrypoint = "agrivibe.main:app"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "postgres: requires TEST_DATABASE_URL pointing to a dedicated local PostgreSQL test database",
+]
 
 [tool.ruff]
 line-length = 120
