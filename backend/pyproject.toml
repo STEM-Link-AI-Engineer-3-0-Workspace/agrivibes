@@ -16,6 +16,8 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.3.0",
     "psycopg[binary]>=3.3.10",
     "psycopg-pool>=3.3.4",
+    "httpx>=0.28.1",
+    "pyjwt[crypto]>=2.15.1",
 ]
 
 [build-system]

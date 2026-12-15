@@ -1,7 +1,78 @@
+import ipaddress
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_LOCAL_AUTH_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_COOKIE_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$", re.ASCII)
+_HOSTNAME_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$",
+    re.ASCII,
+)
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return bool(_HOSTNAME_PATTERN.fullmatch(hostname))
+
+
+def _validate_http_url(
+    value: str,
+    field_name: str,
+    *,
+    require_https: bool = False,
+    require_path: bool = False,
+    forbid_path: bool = False,
+    forbid_query: bool = True,
+) -> tuple[str, str, str]:
+    """Validate an HTTP(S) URL and return (scheme, netloc, hostname) without exposing secrets."""
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{field_name} must be a valid URL.")
+
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port  # Validates numeric port syntax and range when present.
+    except ValueError as error:
+        raise ValueError(f"{field_name} must be a valid URL.") from error
+
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{field_name} must specify a valid port.")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_name} must not contain embedded credentials.")
+
+    if parsed.netloc.endswith(":"):
+        raise ValueError(f"{field_name} must specify a valid port.")
+
+    scheme = parsed.scheme.lower()
+    allowed_schemes = ("https",) if require_https else ("http", "https")
+    if scheme not in allowed_schemes:
+        expected = "https://" if require_https else "http:// or https://"
+        raise ValueError(f"{field_name} must use {expected}.")
+
+    hostname = (parsed.hostname or "").lower()
+    if not parsed.netloc or not _is_valid_hostname(hostname):
+        raise ValueError(f"{field_name} must include a valid hostname.")
+
+    if parsed.fragment:
+        raise ValueError(f"{field_name} must not contain a URL fragment.")
+    if forbid_query and parsed.query:
+        raise ValueError(f"{field_name} must not contain query parameters.")
+    if forbid_path and parsed.path not in ("", "/"):
+        raise ValueError(f"{field_name} must not include a URL path.")
+    if require_path and (not parsed.path or parsed.path == "/"):
+        raise ValueError(f"{field_name} must include a callback path (for example /auth/callback).")
+
+    return scheme, parsed.netloc.lower(), hostname
 
 
 class Settings(BaseSettings):
@@ -63,3 +134,116 @@ class Settings(BaseSettings):
 
     # Optional PostgreSQL connection URL for persistent LangGraph storage.
     database_url: SecretStr | None = None
+
+    # Amazon Cognito Hosted UI authentication settings (disabled by default for local dev/tests).
+    auth_enabled: bool = False
+    cognito_region: str | None = None
+    cognito_user_pool_id: str | None = None
+    cognito_client_id: str | None = None
+    # Optional: leave unset for a public PKCE app client; set only for a confidential app client.
+    cognito_client_secret: SecretStr | None = None
+    cognito_domain: str | None = None
+    cognito_redirect_uri: str | None = None
+    auth_public_origin: str = "http://localhost:8000"
+    auth_frontend_url: str = "http://localhost:7860"
+    auth_cookie_name: str = "agrivibe_session"
+    auth_cookie_secure: bool = False
+    auth_cookie_same_site: Literal["lax", "strict", "none"] = "lax"
+    auth_session_max_age: int = Field(default=3600, gt=0)
+    auth_transaction_ttl: int = Field(default=600, gt=0)
+
+    @field_validator(
+        "cognito_region",
+        "cognito_user_pool_id",
+        "cognito_client_id",
+        "cognito_domain",
+        "cognito_redirect_uri",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("cognito_client_secret", mode="before")
+    @classmethod
+    def _empty_secret_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, SecretStr) and not value.get_secret_value().strip():
+            return None
+        return value
+
+    @field_validator("auth_cookie_same_site", mode="before")
+    @classmethod
+    def _normalize_same_site(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("auth_cookie_name")
+    @classmethod
+    def _validate_cookie_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not _COOKIE_NAME_PATTERN.fullmatch(cleaned):
+            raise ValueError("AUTH_COOKIE_NAME must be a valid RFC cookie-name token.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_auth_settings(self) -> "Settings":
+        if self.auth_cookie_same_site == "none" and not self.auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SAME_SITE='none' requires AUTH_COOKIE_SECURE=true.")
+        # RFC 6265bis: __Host- and __Secure- cookie prefixes require Secure=true.
+        # Note: __Host- cookies must also be issued with Path=/ and without a Domain attribute.
+        if self.auth_cookie_name.startswith(("__Host-", "__Secure-")) and not self.auth_cookie_secure:
+            raise ValueError(
+                "AUTH_COOKIE_NAME with '__Host-' or '__Secure-' prefix requires AUTH_COOKIE_SECURE=true."
+            )
+
+        origin_scheme, origin_netloc, origin_host = _validate_http_url(
+            self.auth_public_origin, "AUTH_PUBLIC_ORIGIN", forbid_path=True
+        )
+        frontend_scheme, _frontend_netloc, frontend_host = _validate_http_url(
+            self.auth_frontend_url, "AUTH_FRONTEND_URL", forbid_path=True
+        )
+
+        if self.cognito_domain is not None:
+            _validate_http_url(self.cognito_domain, "COGNITO_DOMAIN", require_https=True, forbid_path=True)
+        if self.cognito_redirect_uri is not None:
+            _validate_http_url(self.cognito_redirect_uri, "COGNITO_REDIRECT_URI", require_path=True)
+
+        if not self.auth_enabled:
+            return self
+
+        required_fields = (
+            ("COGNITO_REGION", self.cognito_region),
+            ("COGNITO_USER_POOL_ID", self.cognito_user_pool_id),
+            ("COGNITO_CLIENT_ID", self.cognito_client_id),
+            ("COGNITO_DOMAIN", self.cognito_domain),
+            ("COGNITO_REDIRECT_URI", self.cognito_redirect_uri),
+        )
+        missing = [env_name for env_name, val in required_fields if not val]
+        if missing:
+            raise ValueError(f"AUTH_ENABLED=true requires: {', '.join(missing)}.")
+
+        assert self.cognito_redirect_uri is not None
+        redirect_scheme, redirect_netloc, _redirect_host = _validate_http_url(
+            self.cognito_redirect_uri, "COGNITO_REDIRECT_URI", require_path=True
+        )
+        if (redirect_scheme, redirect_netloc) != (origin_scheme, origin_netloc):
+            raise ValueError("COGNITO_REDIRECT_URI must match AUTH_PUBLIC_ORIGIN.")
+
+        if origin_host not in _LOCAL_AUTH_HOSTS:
+            if origin_scheme != "https" or frontend_scheme != "https":
+                raise ValueError("Non-local AUTH_PUBLIC_ORIGIN and AUTH_FRONTEND_URL must use https://.")
+            if not self.auth_cookie_secure:
+                raise ValueError("Non-local authentication deployments require AUTH_COOKIE_SECURE=true.")
+        elif origin_host != frontend_host:
+            raise ValueError(
+                "When AUTH_PUBLIC_ORIGIN is local, AUTH_FRONTEND_URL must use the same local hostname "
+                "(e.g. both 'localhost' or both '127.0.0.1')."
+            )
+
+        return self
