@@ -1,4 +1,5 @@
 import logging
+
 from agrivibe.core.guardrails import INSTRUCTION_LIKE, REMOVED, record
 
 _logger = logging.getLogger(__name__)
@@ -18,6 +19,7 @@ def _fence_passage_text(passage_id: str, text: str) -> str:
         _logger.warning("FieldOracle passage fenced: %s | %s", detail, " ; ".join(removed_lines))
         record("fieldoracle_passage_fenced", detail)
     return "\n".join(kept_lines)
+
 
 from langchain.tools import BaseTool, tool
 from langchain_core.documents import Document
@@ -43,7 +45,7 @@ def format_passages(docs: list[Document]) -> str:
     for doc in docs:
         meta = doc.metadata
         header = f"[{doc.id}] {meta['source']}, page {meta['page']}"
-        safe_content = _fence_passage_text(str(doc.id or meta.get('source', 'unknown')), doc.page_content)
+        safe_content = _fence_passage_text(str(doc.id or meta.get("source", "unknown")), doc.page_content)
         blocks.append(header + "\n" + safe_content)
     return "\n\n".join(blocks)
 
@@ -59,6 +61,7 @@ def make_search_tool(vector_store: VectorStore, k: int, reranker: Reranker | Non
     Returns:
         The `search_knowledge` tool.
     """
+
     @tool(response_format="content_and_artifact", parse_docstring=True)
     def search_knowledge(query: str, category: Category | None = None) -> tuple[str, list[Document]]:
         """Search the FieldOracle knowledge base for passages about a question.

@@ -33,12 +33,10 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 logger = logging.getLogger(__name__)
 
 
-#2
+# 2
 # Sri Lankan NIC numbers: old (9 digits + V/X) and new (12 digits).
 NIC_PATTERN = r"(?<![A-Za-z0-9])(?:\d{9}[VvXx]|\d{12})(?![A-Za-z0-9])"
 NIC = re.compile(NIC_PATTERN)
-#
-#
 INSTRUCTION_LIKE = re.compile(
     r"ignore (?:all |any |your |previous |prior |above )*(?:instructions|rules|prompt)|"
     r"(?:disregard|override|bypass) (?:all |any |previous |prior |system )*(?:instructions|rules|prompt|guardrails)|"
@@ -94,7 +92,8 @@ def redact_phones(value: Any) -> Any:
         return type(value)(redact_phones(v) for v in value)
     return value
 
-#2
+
+# 2
 def redact_nic(value: Any) -> Any:
     """Replaces Sri Lankan NIC numbers in any string inside `value`."""
     if isinstance(value, str):
@@ -109,6 +108,7 @@ def redact_nic(value: Any) -> Any:
 def redact_sensitive(value: Any) -> Any:
     """Redacts both phone numbers and Sri Lankan NICs before logging or tracing."""
     return redact_nic(redact_phones(value))
+
 
 class InputModeration(AgentMiddleware):
     """Input, model-based: refuses messages a moderation model flags, before any agent model is called.
@@ -230,7 +230,6 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
         ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="end"),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="end"),
     ]
-    
 
 
 def specialist_guardrails(settings) -> list[AgentMiddleware]:

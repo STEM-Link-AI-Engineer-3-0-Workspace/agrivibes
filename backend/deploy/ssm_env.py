@@ -3,6 +3,7 @@
 On ECS the task definition injects secrets as environment variables, so SSM_PREFIX is unset and this
 is a no-op. Values are never printed.
 """
+
 import os
 import sys
 

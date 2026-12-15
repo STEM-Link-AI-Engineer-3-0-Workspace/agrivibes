@@ -40,10 +40,16 @@ def setup(client):
         pricing_tiers=[
             PricingTierInput(name="Standard", is_default=True, priority=0, conditions=[], prices=prices),
             PricingTierInput(
-                name="Long context (>272K input)", is_default=False, priority=1,
-                conditions=[PricingTierUsageConditionInput(
-                    usage_detail_pattern="^input", operator="gt", value=272_000,
-                )],
+                name="Long context (>272K input)",
+                is_default=False,
+                priority=1,
+                conditions=[
+                    PricingTierUsageConditionInput(
+                        usage_detail_pattern="^input",
+                        operator="gt",
+                        value=272_000,
+                    )
+                ],
                 prices={k: v * (2 if k.startswith("input") else 1.5) for k, v in prices.items()},
             ),
         ],

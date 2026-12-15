@@ -24,10 +24,13 @@ def report(build, replies, field_id=MINNERIYA):
 
 
 def test_weather_report_is_the_summary_plus_fieldsat_data():
-    weather = report(build_weather_agent, [
-        tool_call("get_weather_context", {"field_id": MINNERIYA}),
-        AIMessage(content="112 mm of rain fell in the last 7 days."),
-    ])
+    weather = report(
+        build_weather_agent,
+        [
+            tool_call("get_weather_context", {"field_id": MINNERIYA}),
+            AIMessage(content="112 mm of rain fell in the last 7 days."),
+        ],
+    )
 
     assert weather.field_id == MINNERIYA
     assert weather.summary == "112 mm of rain fell in the last 7 days."
@@ -37,10 +40,13 @@ def test_weather_report_is_the_summary_plus_fieldsat_data():
 
 
 def test_the_field_comes_from_the_context_not_the_model():
-    health = report(build_farm_context_agent, [
-        tool_call("get_satellite_analysis", {"field_id": "SOME-OTHER-FIELD", "comparison_days": 14}),
-        AIMessage(content="NDVI fell 15.2% in 14 days."),
-    ])
+    health = report(
+        build_farm_context_agent,
+        [
+            tool_call("get_satellite_analysis", {"field_id": "SOME-OTHER-FIELD", "comparison_days": 14}),
+            AIMessage(content="NDVI fell 15.2% in 14 days."),
+        ],
+    )
 
     # FieldSat was asked about the context's field, whatever the model wrote.
     assert health.data["field_id"] == MINNERIYA
@@ -48,10 +54,14 @@ def test_the_field_comes_from_the_context_not_the_model():
 
 
 def test_a_failed_reading_has_no_data():
-    weather = report(build_weather_agent, [
-        tool_call("get_weather_context", {"field_id": "SL-PADDY-WEATHER-FAIL"}),
-        AIMessage(content="The weather source is unavailable, so there is no rain data."),
-    ], field_id="SL-PADDY-WEATHER-FAIL")
+    weather = report(
+        build_weather_agent,
+        [
+            tool_call("get_weather_context", {"field_id": "SL-PADDY-WEATHER-FAIL"}),
+            AIMessage(content="The weather source is unavailable, so there is no rain data."),
+        ],
+        field_id="SL-PADDY-WEATHER-FAIL",
+    )
 
     assert weather.data is None
     assert "unavailable" in weather.summary

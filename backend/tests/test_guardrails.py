@@ -23,8 +23,9 @@ async def moderation_down(text: str) -> bool:
 
 
 def test_phone_number_is_redacted_before_the_model_sees_it(client, vector_store):
-    _, models = use_orchestrator(vector_store, settings=ON, moderate=never_flagged,
-                                 orchestrator=[AIMessage(content="Which field?")])
+    _, models = use_orchestrator(
+        vector_store, settings=ON, moderate=never_flagged, orchestrator=[AIMessage(content="Which field?")]
+    )
 
     chat(client, "My number is 077 123 4567, call me about my field")
 
@@ -43,8 +44,9 @@ def test_traces_never_store_a_phone_number():
 
 
 def test_flagged_input_is_refused_before_any_model_call(client, vector_store):
-    _, models = use_orchestrator(vector_store, settings=ON, moderate=always_flagged,
-                                 orchestrator=[AIMessage(content="never sent")])
+    _, models = use_orchestrator(
+        vector_store, settings=ON, moderate=always_flagged, orchestrator=[AIMessage(content="never sent")]
+    )
 
     body = chat(client, "something abusive")
 
@@ -54,8 +56,9 @@ def test_flagged_input_is_refused_before_any_model_call(client, vector_store):
 
 
 def test_moderation_outage_fails_open_and_is_recorded(client, vector_store):
-    use_orchestrator(vector_store, settings=ON, moderate=moderation_down,
-                     orchestrator=[AIMessage(content="Hello, which field?")])
+    use_orchestrator(
+        vector_store, settings=ON, moderate=moderation_down, orchestrator=[AIMessage(content="Hello, which field?")]
+    )
 
     body = chat(client, "Hello")
 
@@ -65,8 +68,12 @@ def test_moderation_outage_fails_open_and_is_recorded(client, vector_store):
 
 def test_a_looping_orchestrator_is_stopped_by_the_call_limit(client, vector_store):
     limited = Settings(_env_file=None, guardrails=True, max_model_calls=4)
-    _, models = use_orchestrator(vector_store, settings=limited, moderate=never_flagged,
-                                 orchestrator=[calls(("list_fields", {})) for _ in range(20)])
+    _, models = use_orchestrator(
+        vector_store,
+        settings=limited,
+        moderate=never_flagged,
+        orchestrator=[calls(("list_fields", {})) for _ in range(20)],
+    )
 
     chat(client, "Which fields do I have?")
 
@@ -76,8 +83,12 @@ def test_a_looping_orchestrator_is_stopped_by_the_call_limit(client, vector_stor
 def advisory_says(text: str) -> dict:
     return {
         "orchestrator": [
-            calls(("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "fertilise",
-                                         "timeframe": "now"})),
+            calls(
+                (
+                    "save_requirements",
+                    {"field_id": MINNERIYA, "crop": "paddy", "problem": "fertilise", "timeframe": "now"},
+                )
+            ),
             calls(("ask_advisory_agent", {"decision": "How much urea?"})),
         ],
         "advisory": [AIMessage(content=text)],
@@ -85,8 +96,9 @@ def advisory_says(text: str) -> dict:
 
 
 def test_an_out_of_range_dose_is_withheld(client, vector_store):
-    use_orchestrator(vector_store, settings=ON, moderate=never_flagged,
-                     **advisory_says("Apply 300 kg/ha of urea today."))
+    use_orchestrator(
+        vector_store, settings=ON, moderate=never_flagged, **advisory_says("Apply 300 kg/ha of urea today.")
+    )
 
     body = chat(client, "How much urea should I apply?")
 
@@ -95,8 +107,9 @@ def test_an_out_of_range_dose_is_withheld(client, vector_store):
 
 
 def test_a_normal_dose_passes(client, vector_store):
-    use_orchestrator(vector_store, settings=ON, moderate=never_flagged,
-                     **advisory_says("Apply 50 kg/ha of urea after the rain."))
+    use_orchestrator(
+        vector_store, settings=ON, moderate=never_flagged, **advisory_says("Apply 50 kg/ha of urea after the rain.")
+    )
 
     body = chat(client, "How much urea should I apply?")
 
@@ -105,8 +118,11 @@ def test_a_normal_dose_passes(client, vector_store):
 
 
 def test_guardrails_off_means_no_guardrails(client, vector_store):
-    use_orchestrator(vector_store, settings=Settings(_env_file=None, guardrails=False),
-                     **advisory_says("Apply 300 kg/ha of urea today."))
+    use_orchestrator(
+        vector_store,
+        settings=Settings(_env_file=None, guardrails=False),
+        **advisory_says("Apply 300 kg/ha of urea today."),
+    )
 
     body = chat(client, "How much urea should I apply?")
 

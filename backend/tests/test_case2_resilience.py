@@ -105,7 +105,7 @@ def test_specialist_timeout_produces_fallback_and_missing_list():
         state = {"requirements": requirements}
         store = None
         context = None
-        config = {}
+        config = None
 
     async def _run():
         start = time.monotonic()

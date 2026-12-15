@@ -72,4 +72,7 @@ def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     if saved is None:
         return prompt
     farm = saved.value
-    return prompt + f"\n\nThis farmer's saved field is {farm['field_id']} ({farm['crop']}). Use it when they do not name a field."
+    return (
+        prompt
+        + f"\n\nThis farmer's saved field is {farm['field_id']} ({farm['crop']}). Use it when they do not name a field."
+    )

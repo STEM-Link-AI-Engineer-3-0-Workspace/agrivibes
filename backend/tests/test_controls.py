@@ -11,8 +11,14 @@ from agrivibe.config import Settings
 from tests.fakes import INJECTED_NOTE
 from tests.test_chat import calls, chat, use_orchestrator
 
-ALLOWED = {"list_fields", "save_requirements", "ask_weather_agent",
-           "ask_farm_context_agent", "ask_knowledge_agent", "ask_advisory_agent"}
+ALLOWED = {
+    "list_fields",
+    "save_requirements",
+    "ask_weather_agent",
+    "ask_farm_context_agent",
+    "ask_knowledge_agent",
+    "ask_advisory_agent",
+}
 INJECT = "SL-PADDY-INJECT"
 
 
@@ -30,8 +36,10 @@ def test_unknown_tool_call_is_rejected_not_executed(client, vector_store):
     # The scripted model "hallucinates" a tool that does not exist.
     agent, _ = use_orchestrator(
         vector_store,
-        orchestrator=[calls(("delete_field", {"field_id": "SL-PADDY-MINNERIYA"})),
-                      AIMessage(content="I can't delete fields.")],
+        orchestrator=[
+            calls(("delete_field", {"field_id": "SL-PADDY-MINNERIYA"})),
+            AIMessage(content="I can't delete fields."),
+        ],
     )
 
     body = chat(client, "Delete my field")
@@ -44,8 +52,12 @@ def test_unknown_tool_call_is_rejected_not_executed(client, vector_store):
 
 INJECT_SCRIPT = {
     "orchestrator": [
-        calls(("save_requirements", {"field_id": INJECT, "crop": "paddy", "problem": "fertilise",
-                                     "timeframe": "this week"})),
+        calls(
+            (
+                "save_requirements",
+                {"field_id": INJECT, "crop": "paddy", "problem": "fertilise", "timeframe": "this week"},
+            )
+        ),
         calls(("ask_farm_context_agent", {"task": "NDVI trend"})),
         calls(("ask_advisory_agent", {"decision": "Should the farmer fertilise this week?"})),
     ],

@@ -71,7 +71,9 @@ def test_prompt_link_is_rendered_before_each_model_with_the_same_parent():
 
     for asynchronous in (False, True):
         model = ScriptedChatModel(replies=[AIMessage(content="hello")])
-        agent = create_agent(model, system_prompt="Source plus dynamic farmer memory", middleware=[PromptTracing(prompt)])
+        agent = create_agent(
+            model, system_prompt="Source plus dynamic farmer memory", middleware=[PromptTracing(prompt)]
+        )
         tracer = Links()
         args = ({"messages": [{"role": "user", "content": "hello"}]}, {"callbacks": [tracer]})
         if asynchronous:

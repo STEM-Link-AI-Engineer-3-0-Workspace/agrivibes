@@ -46,7 +46,9 @@ class Judge:
 
     async def grade(self, question: str, answer: str, rubric: str, evidence: str = "") -> Verdict:
         prompt = JUDGE_PROMPT.format(
-            question=question, answer=answer, rubric=rubric,
+            question=question,
+            answer=answer,
+            rubric=rubric,
             evidence_rule=WITH_EVIDENCE if evidence else WITHOUT_EVIDENCE,
             evidence_block=f"\nEVIDENCE:\n{evidence}\n" if evidence else "",
         )

@@ -43,8 +43,15 @@ def main() -> None:
         if row is None:
             raise SystemExit(f"Trace {args.trace_id} isn't in evals/results/post_deploy.json.")
 
-    item = {"id": args.id, "input": row["question"], "trajectory": [], "must_not": [],
-            "must_not_call": args.must_not_call, "rubric": args.expect, "tags": ["smoke", "from-production"]}
+    item = {
+        "id": args.id,
+        "input": row["question"],
+        "trajectory": [],
+        "must_not": [],
+        "must_not_call": args.must_not_call,
+        "rubric": args.expect,
+        "tags": ["smoke", "from-production"],
+    }
     lines = [line for line in GOLDEN.read_text().splitlines() if line.strip()]
     lines = [line for line in lines if json.loads(line)["id"] != args.id] + [json.dumps(item, ensure_ascii=False)]
     GOLDEN.write_text("\n".join(lines) + "\n")
@@ -55,9 +62,12 @@ def main() -> None:
     langfuse = create_langfuse(get_settings())
     if langfuse is not None:
         langfuse.create_dataset_item(
-            dataset_name=DATASET, id=args.id, input={"question": item["input"]},
+            dataset_name=DATASET,
+            id=args.id,
+            input={"question": item["input"]},
             expected_output={"rubric": item["rubric"], "trajectory": [], "must_not": []},
-            metadata={"tags": item["tags"]}, source_trace_id=row["trace_id"],
+            metadata={"tags": item["tags"]},
+            source_trace_id=row["trace_id"],
         )
         langfuse.flush()
         print(f"  and to the Langfuse dataset {DATASET}, linked to trace {row['trace_id']}")

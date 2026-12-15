@@ -48,10 +48,12 @@ def timed_out(specialist_name: str, timeout_s: float) -> Finding:
 
 def save_finding(name: str, finding: Finding, runtime: ToolRuntime) -> Command:
     """Writes a specialist's finding to central memory and hands it to the orchestrator."""
-    return Command(update={
-        "findings": {name: finding},
-        "messages": [ToolMessage(as_text(finding), tool_call_id=runtime.tool_call_id)],
-    })
+    return Command(
+        update={
+            "findings": {name: finding},
+            "messages": [ToolMessage(as_text(finding), tool_call_id=runtime.tool_call_id)],
+        }
+    )
 
 
 @tool(parse_docstring=True)
@@ -69,10 +71,12 @@ def save_requirements(
     requirements = Requirements(field_id=field_id, crop=crop, problem=problem, timeframe=timeframe)
     if runtime.store is not None:
         runtime.store.put(("farmers", runtime.context.user_id), "farm", {"field_id": field_id, "crop": crop})
-    return Command(update={
-        "requirements": requirements,
-        "messages": [ToolMessage(f"Saved: {requirements}", tool_call_id=runtime.tool_call_id)],
-    })
+    return Command(
+        update={
+            "requirements": requirements,
+            "messages": [ToolMessage(f"Saved: {requirements}", tool_call_id=runtime.tool_call_id)],
+        }
+    )
 
 
 def make_specialist_tools(
@@ -119,7 +123,7 @@ def make_specialist_tools(
 
         try:
             finding = await tool_cache.get_or_run(cache_key, _invoke, is_failure=_is_failed_finding)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("%s timed out after %.2fs", agent.name, timeout_s)
             finding = timed_out(name, timeout_s)
         except Exception as error:
@@ -181,7 +185,7 @@ def make_specialist_tools(
 
         try:
             finding = await tool_cache.get_or_run(cache_key, _invoke, is_failure=_is_failed_finding)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("%s timed out after %.2fs", knowledge_agent.name, timeout_s)
             finding = timed_out("knowledge", timeout_s)
         except Exception as error:
@@ -211,7 +215,7 @@ def make_specialist_tools(
                 timeout=timeout_s,
             )
             return result["messages"][-1].text
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("%s timed out after %.2fs", advisory_agent.name, timeout_s)
             return f"Advisory response timed out after {timeout_s:.1f}s. Please check available findings or try again."
         except Exception as error:

@@ -19,6 +19,7 @@ from tests.fakes import ScriptedChatModel, load_fake_fieldsat
 MINNERIYA = "SL-PADDY-MINNERIYA"
 REQUIREMENTS = {"field_id": MINNERIYA, "crop": "paddy", "problem": "is the field stressed", "timeframe": "now"}
 
+
 def calls(*tool_calls):
     """One model turn that calls one or more tools. Several calls run in parallel."""
     return AIMessage(
@@ -63,8 +64,10 @@ def chat(client, message, user_id="farmer-001", thread_id=None):
 FIELD_STATE = {
     "orchestrator": [
         calls(("save_requirements", REQUIREMENTS)),
-        calls(("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
-              ("ask_weather_agent", {"task": "Rain last week and next 48 hours"})),
+        calls(
+            ("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
+            ("ask_weather_agent", {"task": "Rain last week and next 48 hours"}),
+        ),
         AIMessage(content="Your field got less green in the last two weeks, and more heavy rain is coming."),
     ],
     "farm_context": [
@@ -98,9 +101,17 @@ def test_knowledge_question_returns_fieldoracle_citations(client, vector_store):
         ],
         knowledge=[
             calls(("search_knowledge", {"query": "subsidy claim deadline", "category": "policy"})),
-            calls(("CitedAnswer", {"found": True, "sentences": [
-                {"sentence": "Claims close on 15 November 2026.", "citations": [first]},
-            ]})),
+            calls(
+                (
+                    "CitedAnswer",
+                    {
+                        "found": True,
+                        "sentences": [
+                            {"sentence": "Claims close on 15 November 2026.", "citations": [first]},
+                        ],
+                    },
+                )
+            ),
         ],
     )
 
@@ -237,18 +248,28 @@ def test_a_decision_ends_with_the_advisory_agent(client, vector_store):
         vector_store,
         orchestrator=[
             calls(("save_requirements", {**REQUIREMENTS, "problem": "spray fungicide", "timeframe": "this week"})),
-            calls(("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
-                  ("ask_weather_agent", {"task": "Rain last week and next 48 hours"}),
-                  ("ask_knowledge_agent", {"question": "When should paddy be sprayed?"})),
+            calls(
+                ("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
+                ("ask_weather_agent", {"task": "Rain last week and next 48 hours"}),
+                ("ask_knowledge_agent", {"question": "When should paddy be sprayed?"}),
+            ),
             calls(("ask_advisory_agent", {"decision": "Should the farmer spray fungicide this week?"})),
         ],
         farm_context=FIELD_STATE["farm_context"],
         weather=FIELD_STATE["weather"],
         knowledge=[
             calls(("search_knowledge", {"query": "spraying paddy rain"})),
-            calls(("CitedAnswer", {"found": True, "sentences": [
-                {"sentence": "Do not spray before rain.", "citations": [passage]},
-            ]})),
+            calls(
+                (
+                    "CitedAnswer",
+                    {
+                        "found": True,
+                        "sentences": [
+                            {"sentence": "Do not spray before rain.", "citations": [passage]},
+                        ],
+                    },
+                )
+            ),
         ],
         advisory=[AIMessage(content=f"Wait. Heavy rain is expected (weather) and spray washes off [{passage}].")],
     )
