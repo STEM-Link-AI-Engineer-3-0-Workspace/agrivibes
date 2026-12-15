@@ -45,7 +45,8 @@ def test_tool_output_fence_strips_injection_phrases():
     fence = ToolOutputFence()
 
     class Req:
-        def __init__(self): self.tool_call = {"name": "get_satellite_analysis", "args": {}}
+        def __init__(self):
+            self.tool_call = {"name": "get_satellite_analysis", "args": {}}
 
     async def handler(_req):
         return ToolMessage(

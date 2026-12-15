@@ -101,11 +101,12 @@ def test_specialist_timeout_produces_fallback_and_missing_list():
     requirements = {"field_id": "SL-PADDY-SLOW", "crop": "paddy", "problem": "rain", "timeframe": "now"}
 
     class FakeRuntime:
-        tool_call_id = "call-1"
-        state = {"requirements": requirements}
-        store = None
-        context = None
-        config = None
+        def __init__(self):
+            self.tool_call_id = "call-1"
+            self.state = {"requirements": requirements}
+            self.store = None
+            self.context = None
+            self.config = {}
 
     async def _run():
         start = time.monotonic()
