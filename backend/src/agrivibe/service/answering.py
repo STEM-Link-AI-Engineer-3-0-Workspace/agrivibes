@@ -22,7 +22,7 @@ def current_turn(messages: list[BaseMessage]) -> list[BaseMessage]:
         The messages from the last user message to the end.
     """
     starts = [i for i, message in enumerate(messages) if isinstance(message, HumanMessage)]
-    return messages[starts[-1]:] if starts else messages
+    return messages[starts[-1] :] if starts else messages
 
 
 def retrieved_chunks(messages: list[BaseMessage]) -> dict[str, Document]:

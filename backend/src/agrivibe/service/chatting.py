@@ -81,4 +81,28 @@ class ChatService:
             findings=result.get("findings") or {},
             trace_id=trace_id,
             guardrails=sorted({name for name, _ in events}),
+            # 2 nd
+            missing=_extract_missing(events, result.get("findings") or {}),
         )
+
+
+# 2nd deployment.This is using event or finding if fail or timeout do extract and return chat responce
+def _extract_missing(events: list[tuple[str, dict]], findings: dict) -> list[str]:
+    """Collects unique specialist/tool names that timed out or errored on this turn."""
+    missing: set[str] = set()
+    for name, payload in events:
+        if name in {"tool_error", "specialist_timeout", "tool_timeout"} and isinstance(payload, dict):
+            target = payload.get("specialist") or payload.get("tool") or payload.get("name")
+            if target:
+                missing.add(str(target))
+    for specialist_name, finding in (findings or {}).items():
+        data = finding.get("data") if isinstance(finding, dict) else getattr(finding, "data", None)
+        summary = finding.get("summary") if isinstance(finding, dict) else getattr(finding, "summary", "")
+        if (
+            isinstance(data, dict)
+            and data.get("error")
+            or isinstance(summary, str)
+            and ("timed out" in summary.lower() or "unavailable" in summary.lower())
+        ):
+            missing.add(str(specialist_name))
+    return sorted(missing)

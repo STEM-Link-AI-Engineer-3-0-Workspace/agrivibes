@@ -46,3 +46,8 @@ cd backend && uv run pytest
 cd frontend && uv run pytest
 cd fieldsat && uv run pytest
 ```
+
+## Extension Settings (Case 2 & Case 3)
+- SPECIALIST_TIMEOUT_S (default: 15.0): Per-specialist timeout in seconds.
+- TOOL_CACHE_TTL_S (default: 300): TTL in seconds for read-only tool cache (failures are never cached).
+- Run backend tests: uv --directory backend run pytest -q

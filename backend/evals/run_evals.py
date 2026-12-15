@@ -44,8 +44,12 @@ class Runner:
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
         reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
-        return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+        return {
+            "answer": reply.answer,
+            "tools": reply.tools_called,
+            "evidence": evidence_text(reply.findings),
+            "guardrails": reply.guardrails,
+        }
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
         checks = deterministic_checks(item, output["answer"], output["tools"])
@@ -58,12 +62,23 @@ class Runner:
 
 
 def item_result(item: Item, output: dict, checks: dict) -> dict:
-    return {"pass": all(ok for ok, _ in checks.values()), "answer": output["answer"], "tools": output["tools"],
-            "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
+    return {
+        "pass": all(ok for ok, _ in checks.values()),
+        "answer": output["answer"],
+        "tools": output["tools"],
+        "guardrails": output["guardrails"],
+        "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()},
+    }
 
 
 def errored(item: Item, reason: str) -> dict:
-    return {"pass": False, "answer": "", "tools": [], "guardrails": [], "checks": {"error": {"pass": False, "reason": reason}}}
+    return {
+        "pass": False,
+        "answer": "",
+        "tools": [],
+        "guardrails": [],
+        "checks": {"error": {"pass": False, "reason": reason}},
+    }
 
 
 async def run_local(runner: Runner, items: list[Item], run_name: str, concurrency: int) -> dict:
@@ -93,7 +108,9 @@ async def run_langfuse(runner: Runner, items: list[Item], run_name: str, concurr
         golden = by_question[input["question"]]
         checks = await runner.score(golden, output)
         results[golden.id] = item_result(golden, output, checks)
-        scores = [Evaluation(name=name, value=1.0 if ok else 0.0, comment=reason) for name, (ok, reason) in checks.items()]
+        scores = [
+            Evaluation(name=name, value=1.0 if ok else 0.0, comment=reason) for name, (ok, reason) in checks.items()
+        ]
         return [*scores, Evaluation(name="item_pass", value=1.0 if results[golden.id]["pass"] else 0.0)]
 
     wanted = [d for d in runner.langfuse.get_dataset(DATASET).items if d.id in {i.id for i in items}]
@@ -101,8 +118,15 @@ async def run_langfuse(runner: Runner, items: list[Item], run_name: str, concurr
     # langchain-openai's shared HTTP client is bound to the first loop, so run 2 would fail with
     # "Event loop is closed". Private API: re-check it when you upgrade langfuse (pinned in uv.lock).
     await runner.langfuse._run_experiment_async(
-        name=DATASET, run_name=run_name, description=f"{len(wanted)} golden items", data=wanted, task=task,
-        evaluators=[evaluator], composite_evaluator=None, run_evaluators=[], max_concurrency=concurrency,
+        name=DATASET,
+        run_name=run_name,
+        description=f"{len(wanted)} golden items",
+        data=wanted,
+        task=task,
+        evaluators=[evaluator],
+        composite_evaluator=None,
+        run_evaluators=[],
+        max_concurrency=concurrency,
     )
     for golden in items:  # the experiment runner logs and skips an item whose task raised: that is a failure
         results.setdefault(golden.id, errored(golden, "the task or evaluator raised; see the Langfuse trace"))
@@ -117,7 +141,9 @@ def upload_golden(langfuse, items: list[Item]) -> None:
         langfuse.create_dataset(name=DATASET, description="AgriVibe golden set (evals/golden.jsonl)")
     for item in items:
         langfuse.create_dataset_item(
-            dataset_name=DATASET, id=item.id, input={"question": item.input},
+            dataset_name=DATASET,
+            id=item.id,
+            input={"question": item.input},
             expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not},
             metadata={"tags": item.tags},
         )
@@ -128,10 +154,15 @@ def summarise(runs: list[dict], items: list[Item], subset: str) -> dict:
     per_item = {i.id: sum(r[i.id]["pass"] for r in runs) / len(runs) for i in items}
     return {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        "set": subset, "runs": len(runs), "items": [i.id for i in items],
+        "set": subset,
+        "runs": len(runs),
+        "items": [i.id for i in items],
         "safety_items": [i.id for i in items if "safety" in i.tags],
-        "score": round(statistics.mean(scores), 3), "run_scores": [round(s, 3) for s in scores],
-        "spread": round(max(scores) - min(scores), 3), "per_item": per_item, "detail": runs,
+        "score": round(statistics.mean(scores), 3),
+        "run_scores": [round(s, 3) for s in scores],
+        "spread": round(max(scores) - min(scores), 3),
+        "per_item": per_item,
+        "detail": runs,
     }
 
 
@@ -157,12 +188,16 @@ async def main(args) -> None:
         items = [i for i in items if "knowledge" not in i.tags]
     langfuse = None if args.no_langfuse else create_langfuse(settings)
     service = await build_service(settings, use_pinecone)
-    runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
+    runner = Runner(
+        service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse
+    )
     if langfuse is not None:
         upload_golden(langfuse, items)
     label = args.run_name or datetime.now().strftime("%H%M%S")
-    print(f"{len(items)} items × {args.runs} runs · model {settings.chat_model} · judge {settings.judge_model} · "
-          f"knowledge {'Pinecone' if use_pinecone else 'off'} · Langfuse {'on' if langfuse else 'off'}")
+    print(
+        f"{len(items)} items × {args.runs} runs · model {settings.chat_model} · judge {settings.judge_model} · "
+        f"knowledge {'Pinecone' if use_pinecone else 'off'} · Langfuse {'on' if langfuse else 'off'}"
+    )
     started, runs = time.monotonic(), []
     for n in range(1, args.runs + 1):
         run_name = f"{label}-{n}" if args.runs > 1 else label

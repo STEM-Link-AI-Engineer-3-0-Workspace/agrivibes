@@ -1,11 +1,4 @@
-"""The specialists, wrapped as tools. The orchestrator calls an agent the way it calls any tool.
-
-This is LangChain's subagents pattern: each tool runs its specialist with `ainvoke` and
-hands back the answer. The tools also connect the specialists to central memory (see
-memory.py): they read the saved requirements into the specialist's task and write the
-specialist's report to the findings.
-"""
-
+import asyncio
 import json
 import logging
 
@@ -15,6 +8,8 @@ from langgraph.types import Command
 
 from agrivibe.agents.fieldsat import FieldContext
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
+from agrivibe.config import Settings
+from agrivibe.core.tool_cache import ReadOnlyToolCache
 
 logger = logging.getLogger(__name__)
 
@@ -43,16 +38,22 @@ def failed(error: Exception) -> Finding:
     return Finding(summary=f"This agent failed and returned nothing ({error}).", data={})
 
 
-def save_finding(name: str, finding: Finding, runtime: ToolRuntime) -> Command:
-    """Writes a specialist's finding to central memory and hands it to the orchestrator.
+def timed_out(specialist_name: str, timeout_s: float) -> Finding:
+    """Fallback finding when a specialist exceeds `specialist_timeout_s`."""
+    return Finding(
+        summary=f"{specialist_name} timed out after {timeout_s:.1f}s; partial evidence may be used.",
+        data={"error": "timeout", "timeout_s": timeout_s},
+    )
 
-    A tool that updates state returns a Command instead of a string. The Command must
-    include the ToolMessage the orchestrator reads as the tool's result.
-    """
-    return Command(update={
-        "findings": {name: finding},
-        "messages": [ToolMessage(as_text(finding), tool_call_id=runtime.tool_call_id)],
-    })
+
+def save_finding(name: str, finding: Finding, runtime: ToolRuntime) -> Command:
+    """Writes a specialist's finding to central memory and hands it to the orchestrator."""
+    return Command(
+        update={
+            "findings": {name: finding},
+            "messages": [ToolMessage(as_text(finding), tool_call_id=runtime.tool_call_id)],
+        }
+    )
 
 
 @tool(parse_docstring=True)
@@ -68,45 +69,63 @@ def save_requirements(
         timeframe: The period it is about, for example "this week". Use "now" if the farmer gave none.
     """
     requirements = Requirements(field_id=field_id, crop=crop, problem=problem, timeframe=timeframe)
-    # Long-term memory: the farmer's field is still known in their next conversation.
     if runtime.store is not None:
         runtime.store.put(("farmers", runtime.context.user_id), "farm", {"field_id": field_id, "crop": crop})
-    return Command(update={
-        "requirements": requirements,
-        "messages": [ToolMessage(f"Saved: {requirements}", tool_call_id=runtime.tool_call_id)],
-    })
+    return Command(
+        update={
+            "requirements": requirements,
+            "messages": [ToolMessage(f"Saved: {requirements}", tool_call_id=runtime.tool_call_id)],
+        }
+    )
 
 
-def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent) -> list[BaseTool]:
-    """Wraps each specialist agent as a tool for the orchestrator.
+def make_specialist_tools(
+    weather_agent,
+    farm_context_agent,
+    knowledge_agent,
+    advisory_agent,
+    settings: Settings | None = None,
+    cache: ReadOnlyToolCache | None = None,
+) -> list[BaseTool]:
+    """Wraps each specialist agent as a tool with timeout and read-only caching."""
+    cfg = settings or Settings()
+    timeout_s = cfg.specialist_timeout_s
+    tool_cache = cache if cache is not None else ReadOnlyToolCache(ttl_s=cfg.tool_cache_ttl_s)
 
-    The docstrings below are what the orchestrator reads when it decides whom to call.
-    Each specialist starts with an empty conversation: it sees the task, not the chat
-    with the farmer.
-
-    Args:
-        weather_agent: Built by build_weather_agent.
-        farm_context_agent: Built by build_farm_context_agent.
-        knowledge_agent: Built by build_fieldoracle_agent, without a checkpointer.
-        advisory_agent: Built by build_advisory_agent.
-
-    Returns:
-        ask_weather_agent, ask_farm_context_agent, ask_knowledge_agent and ask_advisory_agent.
-    """
+    def _is_failed_finding(finding: Finding) -> bool:
+        data = finding.get("data") or {}
+        if data.get("error"):
+            return True
+        summary = (finding.get("summary") or "").lower()
+        return "timed out" in summary or "failed and returned nothing" in summary
 
     async def ask_fieldsat_agent(agent, name: str, task: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]):
-        """Runs the Weather or Farm Context Agent on the saved field and saves its report as a finding."""
         requirements = runtime.state.get("requirements")
         if not requirements:
             finding = Finding(summary="No field is saved yet. Call save_requirements first.", data={})
             return save_finding(name, finding, runtime)
-        try:
-            result = await agent.ainvoke(
-                {"messages": [{"role": "user", "content": brief(task, requirements)}]},
-                context=FieldContext(field_id=requirements["field_id"]),
+
+        cache_key = ReadOnlyToolCache.make_key(
+            f"specialist:{name}",
+            {"field_id": requirements["field_id"], "timeframe": requirements["timeframe"], "task": task},
+        )
+
+        async def _invoke() -> Finding:
+            result = await asyncio.wait_for(
+                agent.ainvoke(
+                    {"messages": [{"role": "user", "content": brief(task, requirements)}]},
+                    context=FieldContext(field_id=requirements["field_id"]),
+                ),
+                timeout=timeout_s,
             )
-            report = result["structured_response"]  # a FieldReport
-            finding = Finding(summary=report.summary, data=report.data or {})
+            report = result["structured_response"]
+            return Finding(summary=report.summary, data=report.data or {})
+
+        try:
+            finding = await tool_cache.get_or_run(cache_key, _invoke, is_failure=_is_failed_finding)
+        except TimeoutError:
+            logger.warning("%s timed out after %.2fs", agent.name, timeout_s)
+            finding = timed_out(name, timeout_s)
         except Exception as error:
             logger.exception("%s failed", agent.name)
             finding = failed(error)
@@ -147,23 +166,33 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             question: A complete question that makes sense on its own, for example "When is the first
                 top dressing due for Bg 300 sown on 2 October 2026?"
         """
-        task = brief(question, runtime.state.get("requirements"))
-        try:
-            result = await knowledge_agent.ainvoke({"messages": [{"role": "user", "content": task}]})
-            answer = result["structured_response"]  # a CitedAnswer
-            # Each sentence followed by the passages it cites, and every cited id once, in order.
+        reqs = runtime.state.get("requirements")
+        task = brief(question, reqs)
+        cache_key = ReadOnlyToolCache.make_key("specialist:knowledge", {"task": task})
+
+        async def _invoke() -> Finding:
+            result = await asyncio.wait_for(
+                knowledge_agent.ainvoke({"messages": [{"role": "user", "content": task}]}),
+                timeout=timeout_s,
+            )
+            answer = result["structured_response"]
             text = " ".join(f"{s.sentence} [{', '.join(s.citations)}]" for s in answer.sentences)
             citations = list(dict.fromkeys(c for s in answer.sentences for c in s.citations))
-            finding = Finding(
+            return Finding(
                 summary=text if answer.found and text else "The knowledge base does not cover this.",
                 data={"found": answer.found, "citations": citations},
             )
+
+        try:
+            finding = await tool_cache.get_or_run(cache_key, _invoke, is_failure=_is_failed_finding)
+        except TimeoutError:
+            logger.warning("%s timed out after %.2fs", knowledge_agent.name, timeout_s)
+            finding = timed_out("knowledge", timeout_s)
         except Exception as error:
             logger.exception("%s failed", knowledge_agent.name)
             finding = failed(error)
         return save_finding("knowledge", finding, runtime)
 
-    # return_direct: the Advisory Agent's answer is the reply. The orchestrator does not reword it.
     @tool(parse_docstring=True, return_direct=True)
     async def ask_advisory_agent(decision: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]) -> str:
         """Ask the Advisory Agent for the final recommendation on a decision, such as whether to spray or fertilise this week.
@@ -174,7 +203,6 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
         Args:
             decision: The decision in one sentence, for example "Should the farmer spray fungicide this week?"
         """
-        # The Advisory Agent has no tools: every finding in central memory goes into its message.
         findings = runtime.state.get("findings") or {}
         evidence = "\n\n".join(f"{name}:\n{as_text(finding)}" for name, finding in findings.items())
         task = brief(
@@ -182,8 +210,14 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
             runtime.state.get("requirements"),
         )
         try:
-            result = await advisory_agent.ainvoke({"messages": [{"role": "user", "content": task}]})
+            result = await asyncio.wait_for(
+                advisory_agent.ainvoke({"messages": [{"role": "user", "content": task}]}),
+                timeout=timeout_s,
+            )
             return result["messages"][-1].text
+        except TimeoutError:
+            logger.warning("%s timed out after %.2fs", advisory_agent.name, timeout_s)
+            return f"Advisory response timed out after {timeout_s:.1f}s. Please check available findings or try again."
         except Exception as error:
             logger.exception("%s failed", advisory_agent.name)
             return failed(error)["summary"]

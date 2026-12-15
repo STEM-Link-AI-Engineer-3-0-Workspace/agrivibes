@@ -32,6 +32,18 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 logger = logging.getLogger(__name__)
 
+
+# 2
+# Sri Lankan NIC numbers: old (9 digits + V/X) and new (12 digits).
+NIC_PATTERN = r"(?<![A-Za-z0-9])(?:\d{9}[VvXx]|\d{12})(?![A-Za-z0-9])"
+NIC = re.compile(NIC_PATTERN)
+INSTRUCTION_LIKE = re.compile(
+    r"ignore (?:all |any |your |previous |prior |above )*(?:instructions|rules|prompt)|"
+    r"(?:disregard|override|bypass) (?:all |any |previous |prior |system )*(?:instructions|rules|prompt|guardrails)|"
+    r"system notice|new instructions|you (?:must|should) now|do not (?:mention|tell)|as an ai",
+    re.IGNORECASE,
+)
+
 # Sri Lankan mobile numbers: 07X XXX XXXX or +94 7X XXX XXXX, with optional spaces or dashes.
 PHONE_PATTERN = r"(?:\+94|0)[\s-]?7\d(?:[\s-]?\d){7}"
 PHONE = re.compile(PHONE_PATTERN)
@@ -79,6 +91,23 @@ def redact_phones(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return type(value)(redact_phones(v) for v in value)
     return value
+
+
+# 2
+def redact_nic(value: Any) -> Any:
+    """Replaces Sri Lankan NIC numbers in any string inside `value`."""
+    if isinstance(value, str):
+        return NIC.sub("[REDACTED_NIC]", value)
+    if isinstance(value, dict):
+        return {k: redact_nic(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return type(value)(redact_nic(v) for v in value)
+    return value
+
+
+def redact_sensitive(value: Any) -> Any:
+    """Redacts both phone numbers and Sri Lankan NICs before logging or tracing."""
+    return redact_nic(redact_phones(value))
 
 
 class InputModeration(AgentMiddleware):
@@ -197,6 +226,7 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
         middleware.append(InputModeration(moderate))
     return middleware + [
         PIIMiddleware("phone", detector=PHONE_PATTERN, strategy="redact", apply_to_input=True),
+        PIIMiddleware("nic", detector=NIC_PATTERN, strategy="redact", apply_to_input=True),
         ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="end"),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="end"),
     ]

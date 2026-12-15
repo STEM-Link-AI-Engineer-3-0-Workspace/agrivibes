@@ -33,16 +33,30 @@ def decide(results: dict, baseline: dict, gate: dict) -> list[tuple[str, bool, s
 
 def report(results: dict, baseline: dict, rules: list[tuple[str, bool, str]]) -> str:
     ok = all(passed for _, passed, _ in rules)
-    lines = [f"## Eval gate: {'✅ PASS' if ok else '❌ FAIL'}", "",
-             (f"{len(results['items'])} items × {results['runs']} runs · score **{results['score']:.2f}** "
-              f"(baseline {baseline['score']:.2f}) · spread {results['spread']:.2f}"), "",
-             "| Rule | Result | Check |", "|---|---|---|"]
+    lines = [
+        f"## Eval gate: {'✅ PASS' if ok else '❌ FAIL'}",
+        "",
+        (
+            f"{len(results['items'])} items × {results['runs']} runs · score **{results['score']:.2f}** "
+            f"(baseline {baseline['score']:.2f}) · spread {results['spread']:.2f}"
+        ),
+        "",
+        "| Rule | Result | Check |",
+        "|---|---|---|",
+    ]
     lines += [f"| {name} | {'✅' if passed else '❌'} | {detail} |" for name, passed, detail in rules]
     lines += ["", "| Item | Pass rate | Baseline | Why it failed (first failing run) |", "|---|---:|---:|---|"]
     for item in results["items"]:
         rate, was = results["per_item"][item], baseline.get("per_item", {}).get(item)
-        why = next((f"{k}: {c['reason']}" for run in results["detail"] for k, c in run[item]["checks"].items()
-                    if not c["pass"]), "")
+        why = next(
+            (
+                f"{k}: {c['reason']}"
+                for run in results["detail"]
+                for k, c in run[item]["checks"].items()
+                if not c["pass"]
+            ),
+            "",
+        )
         flag = " ⬇️" if was is not None and rate < was else ""
         was_text = f"{was:.2f}" if was is not None else "new"
         lines.append(f"| {item} | {rate:.2f}{flag} | {was_text} | {why[:180].replace('|', '/')} |")

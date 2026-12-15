@@ -36,6 +36,7 @@ PRODUCTION_RUBRIC = (
 
 def question_and_answer(raw_input, raw_output) -> tuple[str, str]:
     """The farmer's message and AgriVibe's reply, from a root `chat` observation's stored input and output."""
+
     def last_text(raw, role=None):
         data = json.loads(raw) if isinstance(raw, str) else raw or {}
         messages = data.get("messages", []) if isinstance(data, dict) else []
@@ -63,20 +64,38 @@ async def main(last: int) -> None:
 
     async def evaluator(*, input, output, metadata=None, **_):
         verdict = await judge.grade(input, output, PRODUCTION_RUBRIC)
-        rows.append({"trace_id": (metadata or {}).get("trace_id"), "question": input, "answer": output,
-                     "pass": verdict.passed, "reason": verdict.reason})
+        rows.append(
+            {
+                "trace_id": (metadata or {}).get("trace_id"),
+                "question": input,
+                "answer": output,
+                "pass": verdict.passed,
+                "reason": verdict.reason,
+            }
+        )
         return Evaluation(name="post_deploy_quality", value=1.0 if verdict.passed else 0.0, comment=verdict.reason)
 
-    production_chats = json.dumps([
-        {"type": "string", "column": "name", "operator": "=", "value": "chat"},
-        {"type": "string", "column": "environment", "operator": "=", "value": "production"},
-    ])
+    production_chats = json.dumps(
+        [
+            {"type": "string", "column": "name", "operator": "=", "value": "chat"},
+            {"type": "string", "column": "environment", "operator": "=", "value": "production"},
+        ]
+    )
     # The async core of Langfuse.run_batched_evaluation, for the same reason as in run_evals: the public method
     # starts its own event loop, and the judge's HTTP client is bound to ours. Re-check on langfuse upgrades.
     result = await BatchEvaluationRunner(langfuse).run_async(
-        mapper=mapper, evaluators=[evaluator], filter=production_chats, max_items=last,
-        fields="core,basic,io,metadata", max_concurrency=5, _add_observation_scores_to_trace=True,
-        fetch_batch_size=50, composite_evaluator=None, metadata=None, max_retries=3, verbose=False,
+        mapper=mapper,
+        evaluators=[evaluator],
+        filter=production_chats,
+        max_items=last,
+        fields="core,basic,io,metadata",
+        max_concurrency=5,
+        _add_observation_scores_to_trace=True,
+        fetch_batch_size=50,
+        composite_evaluator=None,
+        metadata=None,
+        max_retries=3,
+        verbose=False,
         resume_from=None,
     )
     langfuse.flush()
@@ -86,8 +105,10 @@ async def main(last: int) -> None:
     for r in rows:
         print(f"{'✓' if r['pass'] else '✗':2} {r['question'][:60]:<62} {r['reason'][:90]}")
     passed = sum(r["pass"] for r in rows)
-    print(f"\n{passed}/{len(rows)} passed · {result.total_scores_created} scores written to Langfuse "
-          f"(post_deploy_quality)")
+    print(
+        f"\n{passed}/{len(rows)} passed · {result.total_scores_created} scores written to Langfuse "
+        f"(post_deploy_quality)"
+    )
     RESULTS.parent.mkdir(exist_ok=True)
     RESULTS.write_text(json.dumps(rows, indent=1, ensure_ascii=False))
     if passed < len(rows):

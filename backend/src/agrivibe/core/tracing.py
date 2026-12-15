@@ -11,7 +11,7 @@ from langfuse.api import NotFoundError
 from langfuse.langchain import CallbackHandler
 
 from agrivibe.config import Settings
-from agrivibe.core.guardrails import redact_phones
+from agrivibe.core.guardrails import redact_sensitive
 
 
 def create_langfuse(settings: Settings) -> Langfuse | None:
@@ -30,7 +30,7 @@ def create_langfuse(settings: Settings) -> Langfuse | None:
         secret_key=settings.langfuse_secret_key.get_secret_value(),
         base_url=settings.langfuse_base_url,
         environment=settings.langfuse_environment,
-        mask=lambda *, data, **_: redact_phones(data),
+        mask=lambda *, data, **_: redact_sensitive(data),
     )
 
 
@@ -81,7 +81,10 @@ class Observability:
     def feedback(self, trace_id: str, positive: bool, comment: str | None = None) -> None:
         """Stores a farmer's 👍/👎 on a trace as the `user_feedback` score."""
         self.client.create_score(
-            trace_id=trace_id, name="user_feedback", value=1.0 if positive else 0.0, data_type="BOOLEAN",
+            trace_id=trace_id,
+            name="user_feedback",
+            value=1.0 if positive else 0.0,
+            data_type="BOOLEAN",
             comment=comment,
         )
 
@@ -135,9 +138,7 @@ class PromptTracing(AgentMiddleware):
     """
 
     def __init__(self, prompt):
-        self.template = ChatPromptTemplate(
-            [SystemMessage(content=prompt.prompt)], metadata={"langfuse_prompt": prompt}
-        )
+        self.template = ChatPromptTemplate([SystemMessage(content=prompt.prompt)], metadata={"langfuse_prompt": prompt})
 
     def wrap_model_call(self, request, handler):
         self.template.invoke({})
@@ -164,7 +165,9 @@ def prompt_tracing(settings: Settings, name: str, source: str) -> list[AgentMidd
             prompt = None
         if prompt is None or prompt.prompt != source:
             prompt = client.create_prompt(
-                name=name, prompt=source, type="text",
+                name=name,
+                prompt=source,
+                type="text",
                 labels=[settings.langfuse_environment],
                 commit_message="Synced from AgriVibe source at startup",
             )

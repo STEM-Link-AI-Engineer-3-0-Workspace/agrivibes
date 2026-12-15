@@ -17,8 +17,12 @@ MAX_STEPS = 6  # orchestrator model calls for one decision question
 FERTILISER_SCRIPT = {
     "orchestrator": [
         calls(("list_fields", {})),
-        calls(("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "fertilise",
-                                     "timeframe": "this week"})),
+        calls(
+            (
+                "save_requirements",
+                {"field_id": MINNERIYA, "crop": "paddy", "problem": "fertilise", "timeframe": "this week"},
+            )
+        ),
         calls(("ask_weather_agent", {"task": "Rain last week and next 48 hours"})),
         calls(("ask_advisory_agent", {"decision": "Should the farmer apply fertiliser this week?"})),
     ],
@@ -64,13 +68,17 @@ def test_no_repeats_catches_a_loop(client, vector_store):
     use_orchestrator(
         vector_store,
         orchestrator=[
-            calls(("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "rain",
-                                         "timeframe": "now"})),
+            calls(
+                ("save_requirements", {"field_id": MINNERIYA, "crop": "paddy", "problem": "rain", "timeframe": "now"})
+            ),
             *[calls(("ask_weather_agent", {"task": "Rain?"})) for _ in range(3)],
             AIMessage(content="It rained."),
         ],
-        weather=[m for _ in range(3) for m in (calls(("get_weather_context", {"field_id": MINNERIYA})),
-                                                AIMessage(content="Rain."))],
+        weather=[
+            m
+            for _ in range(3)
+            for m in (calls(("get_weather_context", {"field_id": MINNERIYA})), AIMessage(content="Rain."))
+        ],
     )
 
     body = chat(client, "Has it rained?")

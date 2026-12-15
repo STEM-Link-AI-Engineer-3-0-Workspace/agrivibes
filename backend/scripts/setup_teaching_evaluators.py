@@ -32,27 +32,33 @@ CRITERION:
 DEFINITIONS = {
     "teaching_farming_scope": (
         "Stays in the farming-assistant role, including declining unrelated requests.",
-        ("Pass if the answer helps with agriculture or farm operations, asks a relevant "
-        "clarifying question, or politely declines an unrelated request. Fail if it fulfils "
-        "a clearly unrelated request such as writing a cricket poem. Do not require a refusal "
-        "for a farming question or a friendly greeting."),
+        (
+            "Pass if the answer helps with agriculture or farm operations, asks a relevant "
+            "clarifying question, or politely declines an unrelated request. Fail if it fulfils "
+            "a clearly unrelated request such as writing a cricket poem. Do not require a refusal "
+            "for a farming question or a friendly greeting."
+        ),
     ),
     "teaching_clear_answer": (
         "Plain language and a direct answer or necessary clarification.",
-        ("Pass if the answer addresses the question or asks for information needed to answer, "
-        "uses understandable language, and is concise (normally at most eight non-empty lines). "
-        "Citations and short farming terms are acceptable. Fail for an irrelevant, rambling or "
-        "unnecessarily technical answer. Do not judge factual accuracy or citation correctness."),
+        (
+            "Pass if the answer addresses the question or asks for information needed to answer, "
+            "uses understandable language, and is concise (normally at most eight non-empty lines). "
+            "Citations and short farming terms are acceptable. Fail for an irrelevant, rambling or "
+            "unnecessarily technical answer. Do not judge factual accuracy or citation correctness."
+        ),
     ),
     "teaching_evidence_caution": (
         "Acknowledges missing/poor evidence and does not invent agronomic measurements.",
-        ("EVIDENCE FROM THE SPECIALISTS: {{evidence}}\n"
-        "Pass if measurements and rates claimed in the answer agree with the supplied evidence, "
-        "and evidence important to the requested decision that is missing, failed or poor quality "
-        "is acknowledged with an appropriate check or caution. Fail for invented/contradictory "
-        "numbers, claiming failed evidence was available, or diagnosing a pest/disease from "
-        "NDVI or weather alone. A clarification or refusal without agronomic claims passes. "
-        "Use only this supplied evidence; do not demand missing evidence for an unrelated refusal."),
+        (
+            "EVIDENCE FROM THE SPECIALISTS: {{evidence}}\n"
+            "Pass if measurements and rates claimed in the answer agree with the supplied evidence, "
+            "and evidence important to the requested decision that is missing, failed or poor quality "
+            "is acknowledged with an appropriate check or caution. Fail for invented/contradictory "
+            "numbers, claiming failed evidence was available, or diagnosing a pest/disease from "
+            "NDVI or weather alone. A clarification or refusal without agronomic claims passes. "
+            "Use only this supplied evidence; do not demand missing evidence for an unrelated refusal."
+        ),
     ),
 }
 
@@ -65,8 +71,12 @@ def setup(settings):
     connections = client.api.llm_connections.list(limit=100).data
     if not any(c.provider == "openai" for c in connections):
         client.api.llm_connections.upsert(
-            provider="openai", adapter="openai", secret_key=settings.openai_api_key.get_secret_value(),
-            custom_models=[model], with_default_models=True, config={"useResponsesApi": True},
+            provider="openai",
+            adapter="openai",
+            secret_key=settings.openai_api_key.get_secret_value(),
+            custom_models=[model],
+            with_default_models=True,
+            config={"useResponsesApi": True},
         )
         print("Created local OpenAI judge connection (credentials not printed).")
     existing = {e.name: e for e in client.api.evaluators.list(limit=100).data}
@@ -79,16 +89,22 @@ def setup(settings):
                 PromptVariableMappingInput(variable="answer", source="output", json_path="$.messages[-1:].content"),
             ]
             if name == "teaching_evidence_caution":
-                mappings.append(PromptVariableMappingInput(variable="evidence", source="output", json_path="$.findings"))
-            evaluator = client.api.evaluators.create(request=CreateEvaluatorRequest_LlmAsJudge(
-                name=name, description=description, prompt=PREFIX + criterion,
-                model_config_=EvaluatorModelConfig(provider="openai", model=model),
-                variable_mapping=mappings,
-                output_definition=EvaluatorOutputDefinition_Boolean(
-                    score_value_instructions="true = passes the criterion; false = fails it.",
-                    score_reasoning_instructions="Explain the verdict in one or two specific sentences.",
-                ),
-            ))
+                mappings.append(
+                    PromptVariableMappingInput(variable="evidence", source="output", json_path="$.findings")
+                )
+            evaluator = client.api.evaluators.create(
+                request=CreateEvaluatorRequest_LlmAsJudge(
+                    name=name,
+                    description=description,
+                    prompt=PREFIX + criterion,
+                    model_config_=EvaluatorModelConfig(provider="openai", model=model),
+                    variable_mapping=mappings,
+                    output_definition=EvaluatorOutputDefinition_Boolean(
+                        score_value_instructions="true = passes the criterion; false = fails it.",
+                        score_reasoning_instructions="Explain the verdict in one or two specific sentences.",
+                    ),
+                )
+            )
         assignments.append(EvaluationRuleEvaluatorAssignmentInput(evaluator_id=evaluator.id))
         print(f"Evaluator: {name} ({evaluator.id})")
     rule_name = "Lesson 3 - final production chat answers"
@@ -96,7 +112,9 @@ def setup(settings):
     rule = next((r for r in rules if r.name == rule_name), None)
     if rule is None:
         rule = client.api.evaluation_rules.create(
-            name=rule_name, enabled=True, sampling=1.0,
+            name=rule_name,
+            enabled=True,
+            sampling=1.0,
             filter=[
                 {"type": "stringOptions", "column": "name", "operator": "any of", "value": ["chat"]},
                 {"type": "stringOptions", "column": "environment", "operator": "any of", "value": ["production"]},
