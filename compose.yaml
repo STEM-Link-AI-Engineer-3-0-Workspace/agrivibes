@@ -11,7 +11,9 @@ services:
     env_file: .env
     environment:
       FIELDSAT_URL: http://fieldsat:8001/mcp
-      LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-production}
+      LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-production}  
+    ports:
+      - "8000:8000"
     depends_on:
       fieldsat:
         condition: service_healthy

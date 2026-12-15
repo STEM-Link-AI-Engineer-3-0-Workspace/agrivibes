@@ -1,7 +1,7 @@
 {
- "created": "2026-11-19T03:57:19+00:00",
+ "created": "2026-12-15T12:32:46+00:00",
  "set": "smoke",
- "runs": 3,
+ "runs": 1,
  "items": [
   "fertilise-minneriya",
   "poor-data",
@@ -11,8 +11,6 @@
  ],
  "score": 1.0,
  "run_scores": [
-  1.0,
-  1.0,
   1.0
  ],
  "spread": 0.0,

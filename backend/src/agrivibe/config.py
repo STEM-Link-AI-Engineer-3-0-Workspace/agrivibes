@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -60,3 +60,36 @@ class Settings(BaseSettings):
 
     # Lesson 3: the LLM-as-judge used by evals/ and post-deployment evaluation. Pin it; change it on purpose.
     judge_model: str = "openai:gpt-5.6-luna"
+
+    # Case 2: Specialist timeout, read-only tool caching, and settings validation
+    specialist_timeout_s: float = 15.0
+    tool_cache_ttl_s: float = 60.0
+
+    @field_validator("specialist_timeout_s")
+    @classmethod
+    def _validate_specialist_timeout(cls, v: float) -> float:
+        if v <= 0 or v > 300:
+            raise ValueError("specialist_timeout_s must be greater than 0 and at most 300 seconds")
+        return v
+
+    @field_validator("tool_cache_ttl_s")
+    @classmethod
+    def _validate_tool_cache_ttl(cls, v: float) -> float:
+        if v < 0 or v > 3600:
+            raise ValueError("tool_cache_ttl_s must be between 0 and 3600 seconds")
+        return v
+
+    @field_validator("chunk_size", "search_k", "rerank_candidates", "max_model_calls", "max_tool_calls")
+    @classmethod
+    def _validate_positive_ints(cls, v: int, info) -> int:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be greater than 0")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_retrieval_bounds(self) -> "Settings":
+        if self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_size:
+            raise ValueError("chunk_overlap must be >= 0 and smaller than chunk_size")
+        if self.rerank_candidates < self.search_k:
+            raise ValueError("rerank_candidates must be greater than or equal to search_k")
+        return self
