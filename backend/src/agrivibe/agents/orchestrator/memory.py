@@ -465,7 +465,7 @@ def format_memory_update_acknowledgement(memory_update: Mapping[str, Any] | None
     return (
         "Committed farm-memory updates for this turn:\n"
         + "\n".join(lines)
-        + "\nBriefly acknowledge these saved or updated farm details in plain language in the farmer's language. "
+        + "\nBriefly acknowledge these saved or updated farm details. "
         "Do not mention internal storage, extraction, or rejected items."
     )
 

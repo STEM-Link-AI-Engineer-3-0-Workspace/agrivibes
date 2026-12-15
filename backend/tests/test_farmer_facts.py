@@ -392,6 +392,13 @@ def test_build_and_format_memory_update_only_include_recognized_committed_change
     prompt_block = format_memory_update_acknowledgement(payload)
     assert "Saved sowing date: 2026-10-10" in prompt_block
     assert "Updated variety: BG 300 -> BG 450" in prompt_block
+    assert (
+        "Briefly acknowledge these saved or updated farm details. "
+        "Do not mention internal storage, extraction, or rejected items."
+    ) in prompt_block
+    assert "language" not in prompt_block.casefold()
+    assert "sinhala" not in prompt_block.casefold()
+    assert "tamil" not in prompt_block.casefold()
     assert "internal_meta" not in prompt_block
     assert "secret-meta" not in prompt_block
     assert "canonical field_id" not in prompt_block
