@@ -26,6 +26,7 @@ from agrivibe.agents.orchestrator.memory import (
     FACT_FIELDS,
     EvidencedFact,
     FactValidationResult,
+    build_memory_update,
     latest_human_segments,
     merge_farmer_facts,
     validate_evidenced_facts,
@@ -336,30 +337,30 @@ class FarmerFactExtractionMiddleware(AgentMiddleware):
     async def abefore_agent(self, state: AgentState, runtime) -> dict[str, Any] | None:
         store = runtime.store
         if store is None:
-            return None
+            return {"memory_update": None}
 
         messages = state.get("messages") or []
         if not messages or not isinstance(messages[-1], HumanMessage):
-            return None
+            return {"memory_update": None}
 
         segments = latest_human_segments(messages)
         if not segments:
-            return None
+            return {"memory_update": None}
 
         try:
             extracted = await self.fact_extractor.extract(segments)
         except Exception as error:  # noqa: BLE001 - extraction failure must never break chat
             logger.warning("Farmer fact extraction failed (%s).", type(error).__name__)
-            return None
+            return {"memory_update": None}
 
         try:
             evaluation = evaluate_extracted_facts(extracted, segments)
         except Exception as error:  # noqa: BLE001 - evaluation failure must never break chat
             logger.warning("Farmer fact evaluation failed (%s).", type(error).__name__)
-            return None
+            return {"memory_update": None}
 
         if not evaluation.accepted:
-            return None
+            return {"memory_update": None}
 
         user_id = runtime.context.user_id
         namespace = ("farmers", user_id)
@@ -370,7 +371,8 @@ class FarmerFactExtractionMiddleware(AgentMiddleware):
                 update = merge_farmer_facts(existing, evaluation.to_validation_result())
                 if update.changed:
                     await store.aput(namespace, "farm", update.merged)
+                    return {"memory_update": build_memory_update(update)}
         except Exception as error:  # noqa: BLE001 - persistence failure must never break chat
             logger.warning("Farmer memory persistence failed (%s).", type(error).__name__)
 
-        return None
+        return {"memory_update": None}

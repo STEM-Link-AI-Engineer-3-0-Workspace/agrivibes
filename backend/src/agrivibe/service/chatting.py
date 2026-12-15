@@ -1,9 +1,9 @@
 from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
-from agrivibe.agents.orchestrator.memory import FarmerContext
+from agrivibe.agents.orchestrator.memory import FarmerContext, format_memory_update_note
 from agrivibe.core.guardrails import start_recording
 from agrivibe.core.tracing import Observability, run_config
 from agrivibe.models.chat import ChatResponse
@@ -64,18 +64,26 @@ class ChatService:
             trace_id, tracer = self.observability.new_trace()
         events = start_recording()  # guardrails and tool errors append here during the run
         result = await self.orchestrator.ainvoke(
-            # The empty findings clear the last question's evidence (see merge_findings).
-            {"messages": [{"role": "user", "content": message}], "findings": {}},
+            # Empty findings and None memory_update clear previous-turn state before the new message runs.
+            {"messages": [{"role": "user", "content": message}], "findings": {}, "memory_update": None},
             run_config("chat", thread_id, tracer, user_id, self.tags),
             context=FarmerContext(user_id=user_id),
         )
         if self.observability is not None and trace_id is not None:
             self.observability.record_events(trace_id, events)
+        last_message = result["messages"][-1]
+        answer = last_message.text
+        if isinstance(last_message, ToolMessage):
+            # return_direct tools (e.g. ask_advisory_agent) bypass the orchestrator's final reply;
+            # prepend a concise farmer-facing note without mutating checkpointed message history.
+            ack_note = format_memory_update_note(result.get("memory_update"))
+            if ack_note:
+                answer = f"{ack_note}\n\n{answer}" if answer else ack_note
         return ChatResponse(
             message=message,
             user_id=user_id,
             thread_id=thread_id,
-            answer=result["messages"][-1].text,
+            answer=answer,
             tools_called=tools_called(current_turn(result["messages"])),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},

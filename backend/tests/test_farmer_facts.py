@@ -9,7 +9,11 @@ from langgraph.store.memory import InMemoryStore
 
 from agrivibe.agents.orchestrator.memory import (
     EvidencedFact,
+    FactUpdateResult,
     FarmerContext,
+    build_memory_update,
+    format_memory_update_acknowledgement,
+    format_memory_update_note,
     format_saved_farm_facts,
     latest_human_segments,
     latest_human_text,
@@ -356,3 +360,51 @@ def test_field_id_boundary_and_case_matching(message, value, evidence, expected)
     else:
         assert result.accepted == {}
         assert "field_id" in result.rejected
+
+
+# --- Phase 3.2b.3 Memory Update Acknowledgement Unit Tests ---
+
+
+def test_build_and_format_memory_update_only_include_recognized_committed_changes():
+    import json
+
+    update = FactUpdateResult(
+        merged={
+            "variety": "BG 450",
+            "sowing_date": "2026-10-10",
+            "crop": "paddy",
+            "internal_meta": "secret-meta",
+        },
+        added={"sowing_date": "2026-10-10", "internal_meta": "secret-meta"},
+        updated={"variety": ("BG 300", "BG 450")},
+        unchanged=["crop"],
+        rejected={"field_id": "canonical field_id must be explicitly stated"},
+    )
+
+    payload = build_memory_update(update)
+    assert payload == {
+        "added": {"sowing_date": "2026-10-10"},
+        "updated": {"variety": ["BG 300", "BG 450"]},
+    }
+    # Must be strictly JSON-serializable for PostgreSQL checkpoint storage.
+    assert json.loads(json.dumps(payload)) == payload
+
+    prompt_block = format_memory_update_acknowledgement(payload)
+    assert "Saved sowing date: 2026-10-10" in prompt_block
+    assert "Updated variety: BG 300 -> BG 450" in prompt_block
+    assert "internal_meta" not in prompt_block
+    assert "secret-meta" not in prompt_block
+    assert "canonical field_id" not in prompt_block
+    assert "paddy" not in prompt_block
+
+    note = format_memory_update_note(payload)
+    assert note == "I have saved your sowing date (2026-10-10) and updated your variety from BG 300 to BG 450."
+
+
+def test_build_and_format_memory_update_return_empty_when_unchanged_or_unrecognized():
+    unchanged = FactUpdateResult(merged={"crop": "paddy"}, unchanged=["crop"], rejected={"variety": "ambiguous"})
+    assert build_memory_update(unchanged) is None
+    assert format_memory_update_acknowledgement(None) == ""
+    assert format_memory_update_acknowledgement({"added": {"unknown_key": "x"}, "updated": {}}) == ""
+    assert format_memory_update_note(None) == ""
+    assert format_memory_update_note({"added": {"unknown_key": "x"}, "updated": {}}) == ""

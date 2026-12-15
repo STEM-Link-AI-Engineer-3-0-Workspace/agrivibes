@@ -20,6 +20,13 @@ from langchain_core.messages import BaseMessage, HumanMessage
 from pydantic import BaseModel, ConfigDict, Field
 
 FACT_FIELDS = ("field_id", "field_name", "crop", "variety", "sowing_date")
+_FACT_LABELS: dict[str, str] = {
+    "field_id": "field ID",
+    "field_name": "field name",
+    "crop": "crop",
+    "variety": "variety",
+    "sowing_date": "sowing date",
+}
 
 _ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 _AMBIGUOUS_PHRASES = (
@@ -334,11 +341,40 @@ def merge_findings(current: dict[str, Finding], update: dict[str, Finding]) -> d
     return current | update
 
 
+class MemoryUpdate(TypedDict):
+    """Turn-scoped record of committed farmer-memory changes (JSON-serializable)."""
+
+    added: dict[str, str]
+    updated: dict[str, list[str]]  # field -> [old_value, new_value]
+
+
+def build_memory_update(result: FactUpdateResult) -> MemoryUpdate | None:
+    """Build a JSON-serializable summary of committed recognized additions/updates, or None."""
+    if not result.changed:
+        return None
+    added = {
+        key: value.strip()
+        for key in FACT_FIELDS
+        if isinstance((value := result.added.get(key)), str) and value.strip()
+    }
+    updated: dict[str, list[str]] = {}
+    for key in FACT_FIELDS:
+        if key not in result.updated:
+            continue
+        old, new = result.updated[key]
+        if isinstance(old, str) and isinstance(new, str) and old.strip() and new.strip():
+            updated[key] = [old.strip(), new.strip()]
+    if not added and not updated:
+        return None
+    return MemoryUpdate(added=added, updated=updated)
+
+
 class AgriVibeState(AgentState):
     """The orchestrator's state: its messages, plus the shared workflow state."""
 
     requirements: NotRequired[Requirements]
     findings: Annotated[dict[str, Finding], merge_findings]
+    memory_update: NotRequired[MemoryUpdate | None]
 
 
 def format_saved_farm_facts(raw: Mapping[str, Any] | None) -> str:
@@ -377,20 +413,104 @@ def format_saved_farm_facts(raw: Mapping[str, Any] | None) -> str:
     return "\n\n".join(sections)
 
 
+def _sanitized_memory_update(memory_update: Mapping[str, Any] | None) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """Extract only recognized added/updated farm facts from a turn-scoped memory_update."""
+    if not memory_update or not isinstance(memory_update, Mapping):
+        return {}, {}
+
+    raw_added = memory_update.get("added")
+    added: dict[str, str] = {}
+    if isinstance(raw_added, Mapping):
+        for key in FACT_FIELDS:
+            value = raw_added.get(key)
+            if isinstance(value, str) and value.strip():
+                added[key] = value.strip()
+
+    raw_updated = memory_update.get("updated")
+    updated: dict[str, tuple[str, str]] = {}
+    if isinstance(raw_updated, Mapping):
+        for key in FACT_FIELDS:
+            pair = raw_updated.get(key)
+            if (
+                isinstance(pair, (list, tuple))
+                and len(pair) == 2
+                and isinstance(pair[0], str)
+                and isinstance(pair[1], str)
+                and pair[0].strip()
+                and pair[1].strip()
+            ):
+                updated[key] = (pair[0].strip(), pair[1].strip())
+
+    return added, updated
+
+
+def format_memory_update_acknowledgement(memory_update: Mapping[str, Any] | None) -> str:
+    """Format a concise system-prompt instruction to acknowledge committed farm-memory updates.
+
+    Includes only committed recognized additions and updates. Never includes rejected facts,
+    unchanged facts, raw evidence, internal extraction labels, or unrelated Store metadata.
+    """
+    added, updated = _sanitized_memory_update(memory_update)
+    if not added and not updated:
+        return ""
+
+    lines: list[str] = []
+    for key in FACT_FIELDS:
+        if key in added:
+            lines.append(f"- Saved {_FACT_LABELS[key]}: {added[key]}")
+        elif key in updated:
+            old_val, new_val = updated[key]
+            lines.append(f"- Updated {_FACT_LABELS[key]}: {old_val} -> {new_val}")
+
+    return (
+        "Committed farm-memory updates for this turn:\n"
+        + "\n".join(lines)
+        + "\nBriefly acknowledge these saved or updated farm details in plain language in the farmer's language. "
+        "Do not mention internal storage, extraction, or rejected items."
+    )
+
+
+def format_memory_update_note(memory_update: Mapping[str, Any] | None) -> str:
+    """Format a short farmer-facing note for return_direct tool replies when memory was committed."""
+    added, updated = _sanitized_memory_update(memory_update)
+    if not added and not updated:
+        return ""
+
+    clauses: list[str] = []
+    if added:
+        saved_items = ", ".join(f"{_FACT_LABELS[k]} ({added[k]})" for k in FACT_FIELDS if k in added)
+        clauses.append(f"saved your {saved_items}")
+    if updated:
+        updated_items = ", ".join(
+            f"{_FACT_LABELS[k]} from {updated[k][0]} to {updated[k][1]}" for k in FACT_FIELDS if k in updated
+        )
+        clauses.append(f"updated your {updated_items}")
+
+    return f"I have {' and '.join(clauses)}."
+
+
 @dynamic_prompt
 async def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     """Adds the farmer's saved facts, from the store, to the orchestrator's system prompt.
 
     This runs before every model call, so a new conversation already knows the facts the
-    farmer provided last time.
+    farmer provided last time, and the current turn acknowledges newly committed updates.
     """
     prompt = request.system_prompt or ""
+    sections: list[str] = [prompt] if prompt else []
+
     store = request.runtime.store
     # Without a store (the orchestrator was built without one) there is nothing to remember.
     saved = await store.aget(("farmers", request.runtime.context.user_id), "farm") if store else None
-    if saved is None or not saved.value:
-        return prompt
-    block = format_saved_farm_facts(saved.value)
-    if not block:
-        return prompt
-    return f"{prompt}\n\n{block}"
+    if saved is not None and saved.value:
+        block = format_saved_farm_facts(saved.value)
+        if block:
+            sections.append(block)
+
+    state = getattr(request, "state", None)
+    memory_update = state.get("memory_update") if isinstance(state, Mapping) else None
+    ack_block = format_memory_update_acknowledgement(memory_update)
+    if ack_block:
+        sections.append(ack_block)
+
+    return "\n\n".join(sections)

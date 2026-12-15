@@ -121,6 +121,7 @@ def _build_service(
     fact_extractor=None,
     farmer_lock: PerFarmerAsyncLock | None = None,
     moderate=None,
+    advisory_replies: list[AIMessage] | None = None,
 ):
     model = ScriptedChatModel(replies=replies)
     fieldsat = asyncio.run(load_fake_fieldsat())
@@ -131,7 +132,7 @@ def _build_service(
         build_weather_agent(ScriptedChatModel(replies=[]), fieldsat),
         build_farm_context_agent(ScriptedChatModel(replies=[]), fieldsat),
         build_fieldoracle_agent(ScriptedChatModel(replies=[]), FakeVectorStore()),
-        build_advisory_agent(ScriptedChatModel(replies=[])),
+        build_advisory_agent(ScriptedChatModel(replies=list(advisory_replies or []))),
         checkpointer=InMemorySaver(),
         store=store,
         guardrails=guards,
@@ -178,6 +179,8 @@ def test_moderation_rejected_message_does_not_invoke_extractor_or_modify_memory(
     saved = asyncio.run(store.aget(("farmers", "farmer-mod"), "farm"))
     assert saved is not None
     assert saved.value == {"variety": "BG 300"}
+    state = service.orchestrator.get_state({"configurable": {"thread_id": reply.thread_id}})
+    assert state.values.get("memory_update") is None
 
 
 def test_moderation_accepted_message_persists_facts_with_same_turn_visibility():
@@ -564,3 +567,215 @@ def test_chat_service_passes_expected_user_id_and_thread_id_to_orchestrator():
     assert second.thread_id != "thread-explicit-1"
     assert orchestrator.invocations[1]["context"].user_id == "farmer-88"
     assert orchestrator.invocations[1]["config"]["configurable"]["thread_id"] == second.thread_id
+
+
+# --- Phase 3.2b.3 Memory Update Acknowledgement Tests ---
+
+
+def test_acknowledgement_on_new_fact_and_cleared_on_next_turn():
+    store = InMemoryStore()
+    extractor = _ScriptedExtractor(
+        [
+            ExtractedFarmerFacts(
+                candidates=[_candidate(field="variety", value="BG 300", evidence="I grow BG 300")]
+            ),
+            ExtractedFarmerFacts(),
+        ]
+    )
+    service, model = _build_service(
+        store,
+        [AIMessage(content="Saved your BG 300 variety."), AIMessage(content="How can I help today?")],
+        fact_extractor=extractor,
+    )
+
+    turn1 = asyncio.run(service.chat("I grow BG 300.", user_id="farmer-ack-1"))
+    turn1_prompt = model.received[0][0].text
+    assert "Committed farm-memory updates for this turn:" in turn1_prompt
+    assert "- Saved variety: BG 300" in turn1_prompt
+
+    state_after_turn1 = service.orchestrator.get_state({"configurable": {"thread_id": turn1.thread_id}})
+    assert state_after_turn1.values["memory_update"] == {"added": {"variety": "BG 300"}, "updated": {}}
+
+    # Turn 2 on the same thread with no new facts must clear memory_update and omit acknowledgement.
+    asyncio.run(service.chat("What is the weather like?", user_id="farmer-ack-1", thread_id=turn1.thread_id))
+    turn2_prompt = model.received[1][0].text
+    assert "Committed farm-memory updates for this turn:" not in turn2_prompt
+    state_after_turn2 = service.orchestrator.get_state({"configurable": {"thread_id": turn1.thread_id}})
+    assert state_after_turn2.values["memory_update"] is None
+
+
+def test_acknowledgement_on_explicit_correction_shows_old_and_new_values():
+    store = InMemoryStore()
+    asyncio.run(store.aput(("farmers", "farmer-ack-corr"), "farm", {"variety": "BG 300", "crop": "paddy"}))
+    extractor = _ScriptedExtractor(
+        [
+            ExtractedFarmerFacts(
+                candidates=[
+                    _candidate(
+                        field="variety",
+                        value="BG 300",
+                        evidence="not BG 300",
+                        polarity="negative",
+                        intent="retraction",
+                    ),
+                    _candidate(
+                        field="variety",
+                        value="BG 450",
+                        evidence="Actually, I grow BG 450",
+                        polarity="positive",
+                        intent="correction",
+                    ),
+                ]
+            )
+        ]
+    )
+    service, model = _build_service(
+        store,
+        [AIMessage(content="Updated your variety to BG 450.")],
+        fact_extractor=extractor,
+    )
+
+    reply = asyncio.run(service.chat("Actually, I grow BG 450, not BG 300.", user_id="farmer-ack-corr"))
+    prompt = model.received[0][0].text
+    assert "Committed farm-memory updates for this turn:" in prompt
+    assert "- Updated variety: BG 300 -> BG 450" in prompt
+    state = service.orchestrator.get_state({"configurable": {"thread_id": reply.thread_id}})
+    assert state.values["memory_update"] == {"added": {}, "updated": {"variety": ["BG 300", "BG 450"]}}
+
+
+def test_no_acknowledgement_for_unchanged_rejected_or_failed_updates():
+    # 1. Repeated unchanged fact
+    store = InMemoryStore()
+    asyncio.run(store.aput(("farmers", "farmer-unchanged"), "farm", {"variety": "BG 300"}))
+    service_same, model_same = _build_service(
+        store,
+        [AIMessage(content="Okay.")],
+        fact_extractor=_ScriptedExtractor(
+            [ExtractedFarmerFacts(candidates=[_candidate(field="variety", value="BG 300", evidence="I grow BG 300")])]
+        ),
+    )
+    reply_same = asyncio.run(service_same.chat("I grow BG 300.", user_id="farmer-unchanged"))
+    assert "Committed farm-memory updates" not in model_same.received[0][0].text
+    assert service_same.orchestrator.get_state({"configurable": {"thread_id": reply_same.thread_id}}).values["memory_update"] is None
+
+    # 2. Rejected / uncertain fact
+    service_rej, model_rej = _build_service(
+        InMemoryStore(),
+        [AIMessage(content="Please confirm.")],
+        fact_extractor=_ScriptedExtractor(
+            [
+                ExtractedFarmerFacts(
+                    candidates=[
+                        _candidate(
+                            field="variety",
+                            value="BG 300",
+                            evidence="I might grow BG 300",
+                            certainty="uncertain",
+                        )
+                    ]
+                )
+            ]
+        ),
+    )
+    reply_rej = asyncio.run(service_rej.chat("I might grow BG 300.", user_id="farmer-rej"))
+    assert "Committed farm-memory updates" not in model_rej.received[0][0].text
+    assert "uncertain" not in model_rej.received[0][0].text
+    assert service_rej.orchestrator.get_state({"configurable": {"thread_id": reply_rej.thread_id}}).values["memory_update"] is None
+
+    # 3. Store aput() failure must NEVER emit acknowledgement
+    service_fail_write, model_fail_write = _build_service(
+        _FailingWriteStore(),
+        [AIMessage(content="Reply without false ack.")],
+        fact_extractor=_ScriptedExtractor(
+            [ExtractedFarmerFacts(candidates=[_candidate(field="variety", value="BG 300", evidence="I grow BG 300")])]
+        ),
+    )
+    reply_fw = asyncio.run(service_fail_write.chat("I grow BG 300.", user_id="farmer-fw"))
+    assert "Committed farm-memory updates" not in model_fail_write.received[0][0].text
+    assert service_fail_write.orchestrator.get_state({"configurable": {"thread_id": reply_fw.thread_id}}).values["memory_update"] is None
+
+    # 4. Extractor failure must NEVER emit acknowledgement
+    service_fail_ext, model_fail_ext = _build_service(
+        InMemoryStore(),
+        [AIMessage(content="Reply after extractor failure.")],
+        fact_extractor=_ScriptedExtractor([RuntimeError("timeout")]),
+    )
+    reply_fe = asyncio.run(service_fail_ext.chat("I grow BG 300.", user_id="farmer-fe"))
+    assert "Committed farm-memory updates" not in model_fail_ext.received[0][0].text
+    assert service_fail_ext.orchestrator.get_state({"configurable": {"thread_id": reply_fe.thread_id}}).values["memory_update"] is None
+
+
+def test_concurrent_updates_emit_scoped_acknowledgements_without_clobbering():
+    store = _DelayedAsyncStore(read_delay=0.03)
+    lock = PerFarmerAsyncLock()
+
+    class _MessageBasedExtractor:
+        async def extract(self, farmer_segments: Sequence[str]) -> ExtractedFarmerFacts:
+            text = " ".join(farmer_segments)
+            if "BG 300" in text:
+                return ExtractedFarmerFacts(
+                    candidates=[_candidate(field="variety", value="BG 300", evidence="I grow BG 300")]
+                )
+            return ExtractedFarmerFacts(
+                candidates=[_candidate(field="sowing_date", value="2026-10-10", evidence="sowed on 10 October 2026")]
+            )
+
+    service, _ = _build_service(
+        store,
+        [AIMessage(content="Reply 1."), AIMessage(content="Reply 2.")],
+        fact_extractor=_MessageBasedExtractor(),
+        farmer_lock=lock,
+    )
+
+    async def run():
+        reply_1, reply_2 = await asyncio.gather(
+            service.chat("I grow BG 300.", user_id="farmer-conc-ack"),
+            service.chat("I sowed on 10 October 2026.", user_id="farmer-conc-ack"),
+        )
+        saved = await store.aget(("farmers", "farmer-conc-ack"), "farm")
+        return reply_1, reply_2, saved
+
+    reply_1, reply_2, saved = asyncio.run(run())
+    assert saved is not None
+    assert saved.value == {"variety": "BG 300", "sowing_date": "2026-10-10"}
+    state_1 = service.orchestrator.get_state({"configurable": {"thread_id": reply_1.thread_id}})
+    state_2 = service.orchestrator.get_state({"configurable": {"thread_id": reply_2.thread_id}})
+    assert state_1.values["memory_update"] == {"added": {"variety": "BG 300"}, "updated": {}}
+    assert state_2.values["memory_update"] == {"added": {"sowing_date": "2026-10-10"}, "updated": {}}
+
+
+def test_return_direct_advisory_acknowledges_committed_update_without_corrupting_history():
+    advisory_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "ask_advisory_agent", "args": {"decision": "Should I spray today?"}, "id": "adv-1"}],
+    )
+
+    # 1. Committed update + return_direct=True -> note prepended to answer, no duplicate AI messages in history.
+    store = InMemoryStore()
+    service, _ = _build_service(
+        store,
+        [advisory_call],
+        fact_extractor=_ScriptedExtractor(
+            [ExtractedFarmerFacts(candidates=[_candidate(field="variety", value="BG 300", evidence="I grow BG 300")])]
+        ),
+        advisory_replies=[AIMessage(content="Wait until tomorrow due to rain.")],
+    )
+    reply = asyncio.run(service.chat("I grow BG 300. Should I spray today?", user_id="farmer-adv-ok"))
+
+    assert reply.tools_called == ["ask_advisory_agent"]
+    assert reply.answer == "I have saved your variety (BG 300).\n\nWait until tomorrow due to rain."
+    messages = service.orchestrator.get_state({"configurable": {"thread_id": reply.thread_id}}).values["messages"]
+    assert [m.type for m in messages] == ["human", "ai", "tool"]
+    assert messages[-1].text == "Wait until tomorrow due to rain."
+
+    # 2. Failed aput() + return_direct=True -> NO acknowledgement note claimed.
+    service_fail, _ = _build_service(
+        _FailingWriteStore(),
+        [advisory_call],
+        fact_extractor=_ScriptedExtractor(
+            [ExtractedFarmerFacts(candidates=[_candidate(field="variety", value="BG 300", evidence="I grow BG 300")])]
+        ),
+        advisory_replies=[AIMessage(content="Wait until tomorrow due to rain.")],
+    )
+    reply_fail = asyncio.run(service_fail.chat("I grow BG 300. Should I spray today?", user_id="farmer-adv-fail"))
+    assert reply_fail.answer == "Wait until tomorrow due to rain."
