@@ -138,14 +138,23 @@ def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
         advisory_agent,
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
-        guardrails=[*orchestrator_guardrails(
-            settings,
-            openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
-            if settings.moderation else None,
-        ), *prompt_tracing(settings, "agrivibe-orchestrator", fieldsat.prompt(ORCHESTRATOR_PROMPT))],
+        guardrails=[
+            *orchestrator_guardrails(
+                settings,
+                openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
+                if settings.moderation
+                else None,
+            ),
+            *prompt_tracing(settings, "agrivibe-orchestrator", fieldsat.prompt(ORCHESTRATOR_PROMPT)),
+        ],
     )
     tags = [f"guardrails:{'on' if settings.guardrails else 'off'}"]
-    return ChatService(orchestrator, observability=get_observability(), tags=tags)
+    return ChatService(
+        orchestrator,
+        observability=get_observability(),
+        tags=tags,
+        language_model=model,
+    )
 
 
 def get_chat_service(request: Request) -> ChatService:

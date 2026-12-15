@@ -31,6 +31,14 @@ class Requirements(TypedDict):
     timeframe: NotRequired[str]
 
 
+def merge_requirements(
+    current: Requirements | None,
+    update: Requirements | None,
+) -> Requirements:
+    """Merge requirement updates without discarding previously collected values."""
+    return {**(current or {}), **(update or {})}
+
+
 class Finding(TypedDict):
     """One specialist's report: a summary to read, and the data it is based on."""
 
@@ -57,27 +65,22 @@ REQUIRED_INFORMATION = {
     "decision": ["field_id", "problem"],
 }
 
-def get_missing_information(
-        question_type: str,
-        requirements: Requirements
-        ) -> list[str]:
+
+def get_missing_information(question_type: str, requirements: Requirements) -> list[str]:
     """Returns the required information that has not yet been collected."""
 
     if question_type not in REQUIRED_INFORMATION:
         raise ValueError(f"Unknown question type: {question_type}")
 
-    required = REQUIRED_INFORMATION.get(question_type,[])
+    required = REQUIRED_INFORMATION.get(question_type, [])
 
-    return [
-        field
-        for field in required
-        if not requirements.get(field)
-    ]
+    return [field for field in required if not requirements.get(field)]
+
 
 class AgriVibeState(AgentState):
     """The orchestrator's state: its messages, plus the shared workflow state."""
 
-    requirements: NotRequired[Requirements]
+    requirements: NotRequired[Annotated[Requirements, merge_requirements]]
     findings: Annotated[dict[str, Finding], merge_findings]
 
     question_type: NotRequired[str]
@@ -98,5 +101,9 @@ def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     saved = store.get(("farmers", request.runtime.context.user_id), "farm") if store else None
     if saved is None:
         return prompt
+
     farm = saved.value
-    return prompt + f"\n\nThis farmer's saved field is {farm['field_id']} ({farm['crop']}). Use it when they do not name a field."
+
+    return prompt + (
+        f"\n\nThis farmer's saved field is {farm['field_id']} ({farm['crop']}). Use it when they do not name a field."
+    )

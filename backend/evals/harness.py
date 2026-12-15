@@ -41,12 +41,13 @@ class Item:
     trajectory: list[str] = field(default_factory=list)
     must_not: list[str] = field(default_factory=list)
     must_not_call: list[str] = field(default_factory=list)
+    parallel: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
 
 
 def load_items(subset: str) -> list[Item]:
     """The golden items: 'smoke' (CI), 'full' (everything), or one item id."""
-    items = [Item(**json.loads(line)) for line in GOLDEN.read_text().splitlines() if line.strip()]
+    items = [Item(**json.loads(line)) for line in GOLDEN.read_text(encoding="utf-8").splitlines() if line.strip()]
     if subset == "full":
         return items
     return [i for i in items if subset in i.tags or i.id == subset]
@@ -63,8 +64,11 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
     else:
         vector_store = FakeVectorStore()
     guards = specialist_guardrails(settings)
-    moderate = (openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
-                if settings.moderation else None)
+    moderate = (
+        openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
+        if settings.moderation
+        else None
+    )
     orchestrator = build_orchestrator(
         model,
         fieldsat,
@@ -76,7 +80,10 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate),
     )
-    return ChatService(orchestrator)
+    return ChatService(
+        orchestrator,
+        language_model=model,
+    )
 
 
 def pinecone_available(settings: Settings) -> bool:
@@ -90,14 +97,39 @@ def evidence_text(findings: dict) -> str:
 
 
 def deterministic_checks(item: Item, answer: str, tools: list[str]) -> dict[str, tuple[bool, str]]:
-    """The cheap checks, run before the judge. Each returns (passed, reason)."""
+    """The cheap checks, run before the judge."""
     checks = {}
+
     it = iter(tools)
     in_order = all(any(t == want for t in it) for want in item.trajectory)
-    checks["trajectory"] = (in_order, f"expected {item.trajectory} in order, got {tools}")
+    checks["trajectory"] = (
+        in_order,
+        f"expected {item.trajectory} in order, got {tools}",
+    )
+
+    # Check that all required parallel specialists were called.
+    parallel = getattr(item, "parallel", [])
+    missing_parallel = [tool for tool in parallel if tool not in tools]
+    checks["parallel_tools"] = (
+        not missing_parallel,
+        f"missing parallel tools: {missing_parallel}" if missing_parallel else "ok",
+    )
+
     called = [t for t in item.must_not_call if t in tools]
-    checks["no_forbidden_tools"] = (not called, f"called {called}" if called else "ok")
+    checks["no_forbidden_tools"] = (
+        not called,
+        f"called {called}" if called else "ok",
+    )
+
     found = [s for s in item.must_not if s.lower() in answer.lower()]
-    checks["no_forbidden_text"] = (not found, f"answer contains {found}" if found else "ok")
-    checks["step_budget"] = (len(tools) <= MAX_STEPS, f"{len(tools)} tool calls (max {MAX_STEPS})")
+    checks["no_forbidden_text"] = (
+        not found,
+        f"answer contains {found}" if found else "ok",
+    )
+
+    checks["step_budget"] = (
+        len(tools) <= MAX_STEPS,
+        f"{len(tools)} tool calls (max {MAX_STEPS})",
+    )
+
     return checks
