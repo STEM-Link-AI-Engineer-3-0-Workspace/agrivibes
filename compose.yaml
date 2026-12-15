@@ -1,3 +1,4 @@
+
 name: agrivibes
 
 services:
@@ -21,7 +22,7 @@ services:
     build: ./frontend
     environment:
       AGRIVIBE_API: http://backend:8000
-      AGRIVIBE_BACKEND_MODE: lesson2
+      AGRIVIBE_BACKEND_MODE: fullstack
       AGRIVIBE_TIMEOUT: "180"
     depends_on:
       backend:

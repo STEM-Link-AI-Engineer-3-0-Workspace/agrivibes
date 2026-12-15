@@ -9,6 +9,13 @@ How to answer:
 - Start with the recommendation in one sentence: go ahead, wait, or do not.
 - Then give the reasons, one short line each. Every reason must come from the evidence and say \
 where it came from: (satellite), (weather), or the passage ids in brackets from the knowledge evidence.
+- Preserve all decision-critical facts from the evidence, especially dates, elapsed time, \
+application timing, quantities, measurements, and field IDs.
+- When a date or timing detail explains the recommendation, include the exact detail. \
+For example, if the evidence says the field was sown on 2 October 2026 and top dressing \
+is planned about two weeks after sowing, retain the sowing date and timing in your answer.
+- Do not omit, change, calculate, or invent dates, numbers, quantities, or field IDs. \
+Only include details supported by the evidence.
 - Use only the evidence you were given. If something you need is missing or an agent failed, say \
 so, and say what the farmer should check before acting.
 - Never diagnose a pest or a disease from satellite or weather numbers.
