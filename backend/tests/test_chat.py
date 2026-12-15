@@ -8,6 +8,7 @@ from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
+from agrivibe.agents.orchestrator.fact_extraction import ExtractedFactCandidate, ExtractedFarmerFacts
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.core.guardrails import advisory_guardrails, orchestrator_guardrails, specialist_guardrails
 from agrivibe.dependencies import get_chat_service
@@ -27,7 +28,7 @@ def calls(*tool_calls):
     )
 
 
-def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
+def use_orchestrator(vector_store, settings=None, moderate=None, fact_extractor=None, **replies):
     """Builds the real agents, each with a scripted model, and puts them behind POST /chat.
 
     Pass `settings` to add the guardrails those settings ask for (Lesson 3), and `moderate`
@@ -50,6 +51,7 @@ def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate) if settings else [],
+        fact_extractor=fact_extractor,
     )
     service = ChatService(agent)
     app.dependency_overrides[get_chat_service] = lambda: service
@@ -210,14 +212,44 @@ def test_a_new_message_clears_findings_but_keeps_requirements(client, vector_sto
 
 
 def test_the_farm_is_remembered_in_a_new_conversation(client, vector_store):
+    class _ExplicitFarmExtractor:
+        async def extract(self, farmer_segments):
+            text = " ".join(farmer_segments)
+            if MINNERIYA not in text:
+                return ExtractedFarmerFacts()
+            return ExtractedFarmerFacts(
+                candidates=[
+                    ExtractedFactCandidate(
+                        field="field_id",
+                        value=MINNERIYA,
+                        evidence=f"My field is {MINNERIYA}",
+                        owner="farmer",
+                        polarity="positive",
+                        certainty="certain",
+                        temporal="current",
+                        intent="assertion",
+                    ),
+                    ExtractedFactCandidate(
+                        field="crop",
+                        value="paddy",
+                        evidence="I grow paddy",
+                        owner="farmer",
+                        polarity="positive",
+                        certainty="certain",
+                        temporal="current",
+                        intent="assertion",
+                    ),
+                ]
+            )
+
     replies = dict(FIELD_STATE)
     replies["orchestrator"] = FIELD_STATE["orchestrator"] + [
         AIMessage(content="Hello again."),
         AIMessage(content="Hello."),
     ]
-    _, models = use_orchestrator(vector_store, **replies)
+    _, models = use_orchestrator(vector_store, fact_extractor=_ExplicitFarmExtractor(), **replies)
 
-    chat(client, "Is my Minneriya field stressed?", user_id="farmer-001")
+    chat(client, f"My field is {MINNERIYA} and I grow paddy. Is it stressed?", user_id="farmer-001")
     chat(client, "Hi", user_id="farmer-001")  # a new thread, same farmer
     chat(client, "Hi", user_id="farmer-002")  # a new thread, another farmer
 

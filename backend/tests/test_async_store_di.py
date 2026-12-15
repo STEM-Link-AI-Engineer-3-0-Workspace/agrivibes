@@ -3,11 +3,16 @@
 import asyncio
 from types import SimpleNamespace
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
 from agrivibe import dependencies
+from agrivibe.agents.orchestrator.fact_extraction import (
+    ExtractedFactCandidate,
+    ExtractedFarmerFacts,
+    FarmerFactExtractionMiddleware,
+)
 from agrivibe.agents.orchestrator.memory import FarmerContext, remember_the_farm
 from agrivibe.agents.orchestrator.tools import save_requirements
 from agrivibe.config import Settings
@@ -55,7 +60,7 @@ def test_settings_masks_database_url_as_secret():
     assert settings.database_url.get_secret_value().endswith("/agrivibe")
 
 
-def test_save_requirements_awaits_store_aput():
+def test_save_requirements_updates_requirements_without_writing_to_store():
     store = AsyncOnlyStore()
     runtime = SimpleNamespace(
         store=store,
@@ -73,18 +78,47 @@ def test_save_requirements_awaits_store_aput():
         )
     )
 
-    assert store.aput_calls == [
-        (("farmers", "farmer-async"), "farm", {"field_id": "SL-PADDY-MINNERIYA", "crop": "paddy"})
-    ]
     assert command.update["requirements"] == {
         "field_id": "SL-PADDY-MINNERIYA",
         "crop": "paddy",
         "problem": "leaf yellowing",
         "timeframe": "this week",
     }
+    assert store.aget_calls == []
+    assert store.aput_calls == []
+    assert asyncio.run(store.aget(("farmers", "farmer-async"), "farm")) is None
+
+
+def test_fact_extraction_middleware_awaits_async_store_apis():
+    class _SingleFactExtractor:
+        async def extract(self, farmer_segments):
+            return ExtractedFarmerFacts(
+                candidates=[
+                    ExtractedFactCandidate(
+                        field="variety",
+                        value="BG 300",
+                        evidence="I grow BG 300",
+                        owner="farmer",
+                        polarity="positive",
+                        certainty="certain",
+                        temporal="current",
+                        intent="assertion",
+                    )
+                ]
+            )
+
+    store = AsyncOnlyStore()
+    middleware = FarmerFactExtractionMiddleware(_SingleFactExtractor())
+    state = {"messages": [HumanMessage(content="I grow BG 300.")]}
+    runtime = SimpleNamespace(store=store, context=FarmerContext(user_id="farmer-async"))
+
+    asyncio.run(middleware.abefore_agent(state, runtime))
+
+    assert store.aget_calls == [(("farmers", "farmer-async"), "farm")]
+    assert store.aput_calls == [(("farmers", "farmer-async"), "farm", {"variety": "BG 300"})]
     saved = asyncio.run(store.aget(("farmers", "farmer-async"), "farm"))
     assert saved is not None
-    assert saved.value == {"field_id": "SL-PADDY-MINNERIYA", "crop": "paddy"}
+    assert saved.value == {"variety": "BG 300"}
 
 
 def test_remember_the_farm_awaits_store_aget_and_includes_saved_farm():

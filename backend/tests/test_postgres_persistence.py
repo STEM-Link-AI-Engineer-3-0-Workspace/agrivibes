@@ -20,6 +20,7 @@ from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
+from agrivibe.agents.orchestrator.fact_extraction import ExtractedFactCandidate, ExtractedFarmerFacts
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.config import Settings
 from agrivibe.db.postgres import database_resources
@@ -262,7 +263,13 @@ def _tool_call(name: str, args: dict, call_id: str = "call-0") -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
-async def _make_chat_service(checkpointer, store, orchestrator_replies: list[AIMessage]):
+async def _make_chat_service(
+    checkpointer,
+    store,
+    orchestrator_replies: list[AIMessage],
+    *,
+    fact_extractor=None,
+):
     """Build a fresh ChatService + orchestrator backed by the given PostgreSQL checkpointer and store."""
     fieldsat = await load_fake_fieldsat()
     vector_store = FakeVectorStore()
@@ -276,35 +283,89 @@ async def _make_chat_service(checkpointer, store, orchestrator_replies: list[AIM
         build_advisory_agent(ScriptedChatModel(replies=[])),
         checkpointer=checkpointer,
         store=store,
+        fact_extractor=fact_extractor,
     )
     return ChatService(orchestrator), orchestrator_model
 
 
+class _PatternFarmExtractor:
+    """Offline extractor for PostgreSQL persistence tests matching explicit field/crop mentions."""
+
+    async def extract(self, farmer_segments):
+        text = " ".join(farmer_segments)
+        candidates: list[ExtractedFactCandidate] = []
+        if "SL-PADDY-MINNERIYA" in text:
+            candidates.append(
+                ExtractedFactCandidate(
+                    field="field_id",
+                    value="SL-PADDY-MINNERIYA",
+                    evidence="SL-PADDY-MINNERIYA",
+                    owner="farmer",
+                    polarity="positive",
+                    certainty="certain",
+                    temporal="current",
+                    intent="assertion",
+                )
+            )
+        if "SL-TEA-PEDRO" in text:
+            candidates.append(
+                ExtractedFactCandidate(
+                    field="field_id",
+                    value="SL-TEA-PEDRO",
+                    evidence="SL-TEA-PEDRO",
+                    owner="farmer",
+                    polarity="positive",
+                    certainty="certain",
+                    temporal="current",
+                    intent="assertion",
+                )
+            )
+        if "paddy" in text.casefold():
+            candidates.append(
+                ExtractedFactCandidate(
+                    field="crop",
+                    value="paddy",
+                    evidence="paddy",
+                    owner="farmer",
+                    polarity="positive",
+                    certainty="certain",
+                    temporal="current",
+                    intent="assertion",
+                )
+            )
+        if "tea" in text.casefold():
+            candidates.append(
+                ExtractedFactCandidate(
+                    field="crop",
+                    value="tea",
+                    evidence="tea",
+                    owner="farmer",
+                    polarity="positive",
+                    certainty="certain",
+                    temporal="current",
+                    intent="assertion",
+                )
+            )
+        return ExtractedFarmerFacts(candidates=candidates)
+
+
 @pytest.mark.postgres
 def test_chat_service_memory_persists_across_recreated_backend(postgres_schema_url):
-    """Real ChatService + save_requirements() persists to PostgreSQL and survives recreated backend resources."""
+    """Real ChatService + FarmerFactExtractionMiddleware persists to PostgreSQL and survives recreated backend resources."""
 
     async def run():
-        # Instance A: open real PostgreSQL resources, run save_requirements via ChatService.chat(), then close.
+        # Instance A: open real PostgreSQL resources, persist explicit facts via middleware, then close.
         async with database_resources(postgres_schema_url) as (_pool_a, store_a, checkpointer_a):
             service_a, _model_a = await _make_chat_service(
                 checkpointer_a,
                 store_a,
-                [
-                    _tool_call(
-                        "save_requirements",
-                        {
-                            "field_id": "SL-PADDY-MINNERIYA",
-                            "crop": "paddy",
-                            "problem": "check stress",
-                            "timeframe": "now",
-                        },
-                    ),
-                    AIMessage(content="Saved your Minneriya paddy field."),
-                ],
+                [AIMessage(content="Saved your Minneriya paddy field.")],
+                fact_extractor=_PatternFarmExtractor(),
             )
-            reply_a = await service_a.chat("Check my Minneriya paddy field.", user_id="farmer-a")
-            assert reply_a.tools_called == ["save_requirements"]
+            reply_a = await service_a.chat(
+                "My field is SL-PADDY-MINNERIYA and I grow paddy.",
+                user_id="farmer-a",
+            )
             thread_a = reply_a.thread_id
             saved_a = await store_a.aget(("farmers", "farmer-a"), "farm")
             assert saved_a is not None
@@ -317,6 +378,7 @@ def test_chat_service_memory_persists_across_recreated_backend(postgres_schema_u
                 checkpointer_b,
                 store_b,
                 [AIMessage(content="Hello again.")],
+                fact_extractor=_PatternFarmExtractor(),
             )
             reply_b = await service_b.chat("Hi", user_id="farmer-a", thread_id=None)
             assert reply_b.thread_id != thread_a
@@ -367,40 +429,19 @@ def test_farmer_memory_isolation_and_low_level_adelete(postgres_schema_url):
     """Farmer isolation + low-level store.adelete() test (NOT a DELETE /memory API test)."""
 
     async def run():
-        # Instance A: save distinct farms for farmer-a and farmer-b through ChatService + save_requirements.
+        # Instance A: save distinct farms for farmer-a and farmer-b through FarmerFactExtractionMiddleware.
         async with database_resources(postgres_schema_url) as (_pool_a, store_a, checkpointer_a):
             service_a, _model_a = await _make_chat_service(
                 checkpointer_a,
                 store_a,
                 [
-                    _tool_call(
-                        "save_requirements",
-                        {
-                            "field_id": "SL-PADDY-MINNERIYA",
-                            "crop": "paddy",
-                            "problem": "check rain",
-                            "timeframe": "now",
-                        },
-                        call_id="save-a",
-                    ),
                     AIMessage(content="Saved farmer A."),
-                    _tool_call(
-                        "save_requirements",
-                        {
-                            "field_id": "SL-TEA-PEDRO",
-                            "crop": "tea",
-                            "problem": "check health",
-                            "timeframe": "now",
-                        },
-                        call_id="save-b",
-                    ),
                     AIMessage(content="Saved farmer B."),
                 ],
+                fact_extractor=_PatternFarmExtractor(),
             )
-            reply_a = await service_a.chat("Check Minneriya.", user_id="farmer-a")
-            reply_b = await service_a.chat("Check Pedro tea.", user_id="farmer-b")
-            assert reply_a.tools_called == ["save_requirements"]
-            assert reply_b.tools_called == ["save_requirements"]
+            reply_a = await service_a.chat("My field is SL-PADDY-MINNERIYA and I grow paddy.", user_id="farmer-a")
+            reply_b = await service_a.chat("My field is SL-TEA-PEDRO and I grow tea.", user_id="farmer-b")
             thread_a, thread_b = reply_a.thread_id, reply_b.thread_id
             del service_a, _model_a
 
