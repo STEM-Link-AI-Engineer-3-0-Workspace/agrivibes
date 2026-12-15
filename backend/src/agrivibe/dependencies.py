@@ -21,6 +21,7 @@ from agrivibe.agents.farm_context.prompts import SYSTEM_PROMPT as FARM_PROMPT
 from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.fieldoracle.prompts import SYSTEM_PROMPT as KNOWLEDGE_PROMPT
 from agrivibe.agents.orchestrator import build_orchestrator
+from agrivibe.agents.orchestrator.fact_extraction import LLMFarmerFactExtractor
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT as ORCHESTRATOR_PROMPT
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.agents.weather.prompts import SYSTEM_PROMPT as WEATHER_PROMPT
@@ -139,6 +140,8 @@ def build_chat_service(
         model, [*advisory_guardrails(settings), *prompt_tracing(settings, "agrivibe-advisory", ADVISORY_PROMPT)]
     )
     # Default to in-memory persistence when no external checkpointer/store is injected.
+    active_store = store if store is not None else InMemoryStore()
+    fact_extractor = LLMFarmerFactExtractor(model)
     orchestrator = build_orchestrator(
         model,
         fieldsat,
@@ -147,12 +150,13 @@ def build_chat_service(
         knowledge_agent,
         advisory_agent,
         checkpointer=checkpointer if checkpointer is not None else InMemorySaver(),
-        store=store if store is not None else InMemoryStore(),
+        store=active_store,
         guardrails=[*orchestrator_guardrails(
             settings,
             openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
             if settings.moderation else None,
         ), *prompt_tracing(settings, "agrivibe-orchestrator", fieldsat.prompt(ORCHESTRATOR_PROMPT))],
+        fact_extractor=fact_extractor,
     )
     tags = [f"guardrails:{'on' if settings.guardrails else 'off'}"]
     return ChatService(orchestrator, observability=get_observability(), tags=tags)

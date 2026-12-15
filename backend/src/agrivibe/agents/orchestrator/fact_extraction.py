@@ -11,11 +11,13 @@ This module implements the extraction and semantic-filtering layer for Case 4:
 """
 
 import json
+import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
+from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,9 +26,14 @@ from agrivibe.agents.orchestrator.memory import (
     FACT_FIELDS,
     EvidencedFact,
     FactValidationResult,
+    latest_human_segments,
+    merge_farmer_facts,
     validate_evidenced_facts,
 )
 from agrivibe.core.guardrails import redact_phones
+from agrivibe.service.farmer_lock import PerFarmerAsyncLock
+
+logger = logging.getLogger(__name__)
 
 FactField = Literal["field_id", "field_name", "crop", "variety", "sowing_date"]
 FactOwner = Literal["farmer", "third_party", "unknown"]
@@ -306,3 +313,64 @@ class LLMFarmerFactExtractor:
         if isinstance(result, dict):
             return ExtractedFarmerFacts.model_validate(result)
         raise TypeError(f"Expected ExtractedFarmerFacts from structured extractor, got {type(result).__name__}")
+
+
+class FarmerFactExtractionMiddleware(AgentMiddleware):
+    """Runs once per turn after InputModeration and before remember_the_farm.
+
+    Because InputModeration uses `abefore_agent` with `jump_to="end"`, placing this
+    middleware after `guardrails` guarantees moderation-rejected messages never reach
+    fact extraction or modify persistent farmer memory, while accepted messages update
+    the Store in time for `remember_the_farm` to inject them on the same turn.
+    """
+
+    def __init__(
+        self,
+        fact_extractor: FarmerFactExtractor,
+        farmer_lock: PerFarmerAsyncLock | None = None,
+    ) -> None:
+        super().__init__()
+        self.fact_extractor = fact_extractor
+        self._farmer_lock = farmer_lock or PerFarmerAsyncLock()
+
+    async def abefore_agent(self, state: AgentState, runtime) -> dict[str, Any] | None:
+        store = runtime.store
+        if store is None:
+            return None
+
+        messages = state.get("messages") or []
+        if not messages or not isinstance(messages[-1], HumanMessage):
+            return None
+
+        segments = latest_human_segments(messages)
+        if not segments:
+            return None
+
+        try:
+            extracted = await self.fact_extractor.extract(segments)
+        except Exception as error:  # noqa: BLE001 - extraction failure must never break chat
+            logger.warning("Farmer fact extraction failed (%s).", type(error).__name__)
+            return None
+
+        try:
+            evaluation = evaluate_extracted_facts(extracted, segments)
+        except Exception as error:  # noqa: BLE001 - evaluation failure must never break chat
+            logger.warning("Farmer fact evaluation failed (%s).", type(error).__name__)
+            return None
+
+        if not evaluation.accepted:
+            return None
+
+        user_id = runtime.context.user_id
+        namespace = ("farmers", user_id)
+        try:
+            async with self._farmer_lock.acquire(user_id):
+                saved = await store.aget(namespace, "farm")
+                existing = saved.value if saved is not None and isinstance(saved.value, dict) else None
+                update = merge_farmer_facts(existing, evaluation.to_validation_result())
+                if update.changed:
+                    await store.aput(namespace, "farm", update.merged)
+        except Exception as error:  # noqa: BLE001 - persistence failure must never break chat
+            logger.warning("Farmer memory persistence failed (%s).", type(error).__name__)
+
+        return None

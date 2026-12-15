@@ -3,10 +3,12 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
 
+from agrivibe.agents.orchestrator.fact_extraction import FarmerFactExtractionMiddleware, FarmerFactExtractor
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, remember_the_farm
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
 from agrivibe.agents.orchestrator.tools import make_specialist_tools, save_requirements
 from agrivibe.core.mcp import FieldSat, pick_tools
+from agrivibe.service.farmer_lock import PerFarmerAsyncLock
 
 
 def build_orchestrator(
@@ -19,6 +21,8 @@ def build_orchestrator(
     checkpointer: Checkpointer = None,
     store: BaseStore | None = None,
     guardrails=(),
+    fact_extractor: FarmerFactExtractor | None = None,
+    farmer_lock: PerFarmerAsyncLock | None = None,
 ):
     """Builds the orchestrator: the one agent the farmer talks to.
 
@@ -46,11 +50,15 @@ def build_orchestrator(
         save_requirements,
         *make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent),
     ]
+    middleware = [*guardrails]
+    if fact_extractor is not None:
+        middleware.append(FarmerFactExtractionMiddleware(fact_extractor, farmer_lock=farmer_lock))
+    middleware.append(remember_the_farm)
     return create_agent(
         model,
         tools=tools,
         system_prompt=fieldsat.prompt(SYSTEM_PROMPT),
-        middleware=[*guardrails, remember_the_farm],
+        middleware=middleware,
         state_schema=AgriVibeState,
         context_schema=FarmerContext,
         checkpointer=checkpointer,
