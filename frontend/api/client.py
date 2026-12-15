@@ -46,7 +46,7 @@ class AgriVibeClient:
         )
         self.lesson2_user_id = lesson2_user_id
         self.farmer_id = farmer_id
-        self.supports_saved_conversations = supports_saved_conversations
+        self.supports_saved_conversations = supports_saved_conversations and lesson2_user_id is None
 
     def is_up(self) -> bool:
         """Returns True when GET /health answers {"status": "ok"}."""
@@ -89,7 +89,7 @@ class AgriVibeClient:
         """Loads a saved conversation."""
         if not self.supports_saved_conversations:
             raise ConversationNotFound(
-                "Saved conversations are not available in this deployment. Start a new conversation."
+                "This conversation cannot be reopened because saved conversations are not available in this deployment. Start a new conversation."
             )
         return read(
             Thread,
