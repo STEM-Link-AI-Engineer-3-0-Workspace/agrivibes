@@ -52,8 +52,7 @@ async def delete_memory(
     if settings.auth_enabled:
         auth_store = get_auth_store(http_request)
         session = await get_current_session(http_request, settings, auth_store)
-        if http_request.headers.get("origin") or http_request.headers.get("referer"):
-            _validate_trusted_origin(http_request, settings)
+        _validate_trusted_origin(http_request, settings)
         if user_id != session.user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -170,14 +170,22 @@ def test_authenticated_delete_enforces_identity_401_403_and_origin():
 
     alice_client = TestClient(app, cookies={"agrivibe_session": "alice-tok"})
 
-    # Alice cannot delete Bob's memory -> 403, Bob's memory remains intact.
-    r_foreign = alice_client.delete("/memory/sub-bob")
+    # Missing both Origin and Referer headers -> 403, Alice's memory remains intact.
+    r_missing_origin = alice_client.delete("/memory/sub-alice")
+    assert r_missing_origin.status_code == 403
+    assert r_missing_origin.json() == {"detail": "Invalid request origin."}
+    assert asyncio.run(store.aget(("farmers", "sub-alice"), "farm")) is not None
+
+    # Alice cannot delete Bob's memory even with a trusted Origin -> 403, Bob's memory remains intact.
+    r_foreign = alice_client.delete("/memory/sub-bob", headers={"Origin": "http://localhost:7860"})
     assert r_foreign.status_code == 403
+    assert r_foreign.json() == {"detail": "Cannot delete another farmer's memory."}
     assert asyncio.run(store.aget(("farmers", "sub-bob"), "farm")) is not None
 
     # Untrusted cross-site Origin header -> 403, Alice's memory remains intact.
     r_csrf = alice_client.delete("/memory/sub-alice", headers={"Origin": "https://evil.example.com"})
     assert r_csrf.status_code == 403
+    assert r_csrf.json() == {"detail": "Invalid request origin."}
     assert asyncio.run(store.aget(("farmers", "sub-alice"), "farm")) is not None
 
 
@@ -288,12 +296,22 @@ def test_postgres_delete_memory_persists_across_restart_isolates_farmers_and_pre
                 base_url="http://localhost:8000",
                 cookies={"agrivibe_session": alice_sess.raw_token},
             ) as http_a:
-                # Alice cannot delete Bob's memory.
-                r_bob = await http_a.delete("/memory/cognito-sub-bob")
+                # Missing Origin/Referer is rejected with 403.
+                r_no_origin = await http_a.delete("/memory/cognito-sub-alice")
+                assert r_no_origin.status_code == 403
+
+                # Alice cannot delete Bob's memory even with a trusted Origin.
+                r_bob = await http_a.delete(
+                    "/memory/cognito-sub-bob",
+                    headers={"Origin": "http://localhost:7860"},
+                )
                 assert r_bob.status_code == 403
 
-                # Alice deletes her own memory (root + nested).
-                r_alice = await http_a.delete("/memory/cognito-sub-alice")
+                # Alice deletes her own memory (root + nested) with a trusted Origin.
+                r_alice = await http_a.delete(
+                    "/memory/cognito-sub-alice",
+                    headers={"Origin": "http://localhost:7860"},
+                )
                 assert r_alice.status_code == 200
                 assert r_alice.json() == {"user_id": "cognito-sub-alice", "deleted": True, "deleted_count": 2}
 
