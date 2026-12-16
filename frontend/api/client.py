@@ -1,20 +1,33 @@
 """The HTTP calls to the AgriVibe backend, with every failure turned into one readable error.
 
-The full-stack backend decides identity on the server. Explicit Lesson 2 mode sends a demo user id.
+The full-stack backend decides identity on the server. Explicit Lesson 2 mode sends a demo user id
+only when authentication is disabled. When authentication is enabled, browser session cookies are
+forwarded per request via explicit headers and never persisted in the shared httpx cookie jar.
 """
 
+import http.cookiejar
 from typing import Any
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import settings
-from api.models import ChatReply, Thread, ThreadSummary
+from api.models import AuthSessionInfo, ChatReply, Thread, ThreadSummary
 
 # A multi-agent turn usually takes 15 to 45 seconds, but a decision question has taken two minutes.
 TIMEOUT_SECONDS = 180.0
 
 UNREADABLE = "AgriVibe sent a reply the app could not read."
+
+
+class _RejectAllCookiesPolicy(http.cookiejar.DefaultCookiePolicy):
+    """CookiePolicy that prevents httpx from ever storing or auto-sending cookies across requests."""
+
+    def set_ok(self, cookie, request) -> bool:
+        return False
+
+    def return_ok(self, cookie, request) -> bool:
+        return False
 
 
 class BackendUnavailable(Exception):
@@ -25,12 +38,41 @@ class ConversationNotFound(BackendUnavailable):
     """The conversation no longer exists, for example because it was deleted in another tab."""
 
 
+class AuthenticationRequired(BackendUnavailable):
+    """The backend rejected the request with HTTP 401; the user must sign in again."""
+
+
+class AccessForbidden(BackendUnavailable):
+    """The backend rejected the request with HTTP 403."""
+
+
+def _request_headers(
+    *,
+    cookie_header: str | None = None,
+    origin: str | None = None,
+    referer: str | None = None,
+) -> dict[str, str] | None:
+    headers: dict[str, str] = {}
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    if origin:
+        headers["Origin"] = origin
+    if referer:
+        headers["Referer"] = referer
+    return headers or None
+
+
 class AgriVibeClient:
-    """Calls the AgriVibe backend over HTTP."""
+    """Calls the AgriVibe backend over HTTP without sharing per-user cookies across requests."""
 
     def __init__(
-        self, base_url: str, timeout: float = TIMEOUT_SECONDS,
-        transport: httpx.BaseTransport | None = None, *, lesson2_user_id: str | None = None,
+        self,
+        base_url: str,
+        timeout: float = TIMEOUT_SECONDS,
+        transport: httpx.BaseTransport | None = None,
+        *,
+        lesson2_user_id: str | None = None,
+        auth_enabled: bool = False,
     ):
         """Initializes the client.
 
@@ -38,9 +80,18 @@ class AgriVibeClient:
             base_url: Where the backend runs, for example http://127.0.0.1:8000.
             timeout: Seconds to wait for one call. A chat turn is the slowest.
             transport: Tests pass an httpx.MockTransport here instead of a real network.
+            lesson2_user_id: Demo user ID used only when auth_enabled is False.
+            auth_enabled: When True, omits client-supplied user_id from POST /chat.
         """
-        self.http = httpx.Client(base_url=base_url, timeout=timeout, transport=transport)
+        non_storing_jar = http.cookiejar.CookieJar(policy=_RejectAllCookiesPolicy())
+        self.http = httpx.Client(
+            base_url=base_url,
+            timeout=timeout,
+            transport=transport,
+            cookies=non_storing_jar,
+        )
         self.lesson2_user_id = lesson2_user_id
+        self.auth_enabled = auth_enabled
 
     def is_up(self) -> bool:
         """Returns True when GET /health answers {"status": "ok"}."""
@@ -49,39 +100,74 @@ class AgriVibeClient:
         except (httpx.HTTPError, ValueError):
             return False
 
-    def chat(self, message: str, thread_id: str | None = None) -> ChatReply:
+    def auth_me(self, *, cookie_header: str | None = None) -> AuthSessionInfo:
+        """Resolves the authenticated farmer session via GET /auth/me."""
+        headers = _request_headers(cookie_header=cookie_header)
+        return read(AuthSessionInfo, self._call("GET", "/auth/me", headers=headers))
+
+    def auth_logout(
+        self,
+        *,
+        cookie_header: str | None = None,
+        origin: str | None = None,
+        referer: str | None = None,
+    ) -> None:
+        """Revokes the authenticated session via POST /auth/logout, forwarding actual browser origin headers."""
+        headers = _request_headers(cookie_header=cookie_header, origin=origin, referer=referer)
+        self._call("POST", "/auth/logout", headers=headers)
+
+    def chat(
+        self,
+        message: str,
+        thread_id: str | None = None,
+        *,
+        cookie_header: str | None = None,
+    ) -> ChatReply:
         """Sends one message to the orchestrator. None starts a new conversation."""
-        body = {"message": message, "thread_id": thread_id}
-        if self.lesson2_user_id is not None:
+        body: dict[str, Any] = {"message": message, "thread_id": thread_id}
+        if not self.auth_enabled and self.lesson2_user_id is not None:
             body["user_id"] = self.lesson2_user_id
-        return read(ChatReply, self._call("POST", "/chat", json=body))
+        headers = _request_headers(cookie_header=cookie_header)
+        return read(ChatReply, self._call("POST", "/chat", json=body, headers=headers))
 
-    def feedback(self, trace_id: str, positive: bool) -> None:
+    def feedback(
+        self,
+        trace_id: str,
+        positive: bool,
+        *,
+        cookie_header: str | None = None,
+    ) -> None:
         """Sends the farmer's 👍/👎 on one reply. The backend stores it as a Langfuse score (Lesson 3)."""
-        self._call("POST", "/feedback", json={"trace_id": trace_id, "positive": positive})
+        headers = _request_headers(cookie_header=cookie_header)
+        self._call("POST", "/feedback", json={"trace_id": trace_id, "positive": positive}, headers=headers)
 
-    def list_threads(self) -> list[ThreadSummary]:
+    def list_threads(self, *, cookie_header: str | None = None) -> list[ThreadSummary]:
         """The farmer's conversations, the most recently used first."""
         if self.lesson2_user_id is not None:
             return []  # The Session 2 backend has no saved-conversation endpoints.
-        return read(list[ThreadSummary], self._call("GET", "/threads"))
+        headers = _request_headers(cookie_header=cookie_header)
+        return read(list[ThreadSummary], self._call("GET", "/threads", headers=headers))
 
-    def get_thread(self, thread_id: str) -> Thread:
+    def get_thread(self, thread_id: str, *, cookie_header: str | None = None) -> Thread:
         """One conversation with every turn and its evidence."""
         if self.lesson2_user_id is not None:
             raise ConversationNotFound("Lesson 2 conversations cannot be reopened. Start a new one.")
-        return read(Thread, self._call("GET", f"/threads/{thread_id}"))
+        headers = _request_headers(cookie_header=cookie_header)
+        return read(Thread, self._call("GET", f"/threads/{thread_id}", headers=headers))
 
-    def delete_thread(self, thread_id: str) -> None:
+    def delete_thread(self, thread_id: str, *, cookie_header: str | None = None) -> None:
         """Deletes one conversation."""
         if self.lesson2_user_id is not None:
             raise BackendUnavailable("The Lesson 2 backend does not support deleting conversations.")
-        self._call("DELETE", f"/threads/{thread_id}")
+        headers = _request_headers(cookie_header=cookie_header)
+        self._call("DELETE", f"/threads/{thread_id}", headers=headers)
 
     def _call(self, method: str, path: str, **kwargs) -> Any:
         """Makes one request and returns its JSON body, or None for an empty one.
 
         Raises:
+            AuthenticationRequired: The backend answered 401.
+            AccessForbidden: The backend answered 403.
             ConversationNotFound: The backend answered 404.
             BackendUnavailable: The backend was down, too slow, failed or sent something unreadable.
         """
@@ -95,6 +181,10 @@ class AgriVibeClient:
             raise BackendUnavailable("AgriVibe's advisory service is not reachable right now.") from error
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
+            if status == 401:
+                raise AuthenticationRequired("Please sign in to continue.") from None
+            if status == 403:
+                raise AccessForbidden("You do not have permission to perform this action.") from None
             if status == 404:
                 raise ConversationNotFound("That conversation no longer exists. Start a new one.") from error
             if status == 422:
@@ -135,6 +225,8 @@ def read(shape: Any, data: Any) -> Any:
 # The one client the page uses. Handlers look it up as `client.agrivibe` when they run, so tests
 # can swap it for a fake.
 agrivibe = AgriVibeClient(
-    settings.API, timeout=settings.TIMEOUT,
+    settings.API,
+    timeout=settings.TIMEOUT,
     lesson2_user_id=settings.LESSON2_USER_ID if settings.BACKEND_MODE == "lesson2" else None,
+    auth_enabled=settings.AUTH_ENABLED,
 )

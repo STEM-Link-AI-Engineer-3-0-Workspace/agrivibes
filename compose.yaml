@@ -8,6 +8,8 @@ services:
 
   postgres:
     image: postgres:17
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-agrivibe}
       POSTGRES_USER: ${POSTGRES_USER:-agrivibe}
@@ -28,6 +30,8 @@ services:
       FIELDSAT_URL: http://fieldsat:8001/mcp
       LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-production}
       DATABASE_URL: postgresql://${POSTGRES_USER:-agrivibe}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-agrivibe}
+    ports:
+    - "127.0.0.1:8000:8000"
     depends_on:
       fieldsat:
         condition: service_healthy
@@ -41,6 +45,9 @@ services:
       AGRIVIBE_API: http://backend:8000
       AGRIVIBE_BACKEND_MODE: lesson2
       AGRIVIBE_TIMEOUT: "180"
+      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-agrivibe_session}
+      AGRIVIBE_PUBLIC_API: ${AGRIVIBE_PUBLIC_API:-${AUTH_PUBLIC_ORIGIN:-}}
     depends_on:
       backend:
         condition: service_healthy

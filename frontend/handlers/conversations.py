@@ -19,25 +19,46 @@ def header_for(turns: list[Turn], online: bool | None = True) -> str:
     return page.header(turns[0].message if turns else None, field, online)
 
 
-def thread_list(selected: str | None):
+def _cookie_for(request: gr.Request | None) -> str | None:
+    if not settings.AUTH_ENABLED:
+        return None
+    from handlers.auth import extract_session_cookie
+
+    return extract_session_cookie(request)
+
+
+def thread_list(selected: str | None, request: gr.Request | None = None):
     """The sidebar's conversations, freshly loaded, with one selected. Unchanged if the backend is down."""
     if settings.BACKEND_MODE == "lesson2":
         return gr.Radio(choices=[], value=None, visible=False)
     try:
-        return gr.Radio(choices=page.thread_choices(client.agrivibe.list_threads()), value=selected)
+        if settings.AUTH_ENABLED:
+            threads = client.agrivibe.list_threads(cookie_header=_cookie_for(request))
+        else:
+            threads = client.agrivibe.list_threads()
+        return gr.Radio(choices=page.thread_choices(threads), value=selected)
     except BackendUnavailable:
         return gr.skip()
 
 
-def opened(thread_id: str):
+def opened(thread_id: str, request: gr.Request | None = None):
     """One saved conversation, loaded from the backend."""
-    thread = client.agrivibe.get_thread(thread_id)
-    return messages.chat_messages(thread.history), thread_id, thread.history, header_for(thread.history), thread_list(thread_id)
+    if settings.AUTH_ENABLED:
+        thread = client.agrivibe.get_thread(thread_id, cookie_header=_cookie_for(request))
+    else:
+        thread = client.agrivibe.get_thread(thread_id)
+    return (
+        messages.chat_messages(thread.history),
+        thread_id,
+        thread.history,
+        header_for(thread.history),
+        thread_list(thread_id, request=request),
+    )
 
 
-def fresh():
+def fresh(request: gr.Request | None = None):
     """A new, empty conversation. The backend still remembers the farmer's field from earlier ones."""
-    return [], None, [], header_for([]), thread_list(None)
+    return [], None, [], header_for([]), thread_list(None, request=request)
 
 
 def on_load(request: gr.Request):
@@ -53,33 +74,36 @@ def on_load(request: gr.Request):
         return offline, [], url_thread_id, [], header_for([], online=False), gr.skip()
     if url_thread_id:
         try:
-            return gr.Markdown(visible=False), *opened(url_thread_id)
+            return gr.Markdown(visible=False), *opened(url_thread_id, request=request)
         except BackendUnavailable:  # deleted, or never existed: start fresh, and the URL drops it
             pass
-    return gr.Markdown(visible=False), *fresh()
+    return gr.Markdown(visible=False), *fresh(request=request)
 
 
-def open_thread(thread_id: str | None):
+def open_thread(thread_id: str | None, request: gr.Request | None = None):
     """Opens the conversation picked in the sidebar."""
     if not thread_id:
         return (gr.skip(),) * 5
     try:
-        return opened(thread_id)
+        return opened(thread_id, request=request)
     except BackendUnavailable as error:
         gr.Warning(str(error))
-        return fresh()
+        return fresh(request=request)
 
 
-def delete_thread(thread_id: str | None):
+def delete_thread(thread_id: str | None, request: gr.Request | None = None):
     """Deletes the open conversation, after the browser asked the farmer to confirm."""
     if not thread_id:
         return (gr.skip(),) * 5
     try:
-        client.agrivibe.delete_thread(thread_id)
+        if settings.AUTH_ENABLED:
+            client.agrivibe.delete_thread(thread_id, cookie_header=_cookie_for(request))
+        else:
+            client.agrivibe.delete_thread(thread_id)
     except ConversationNotFound:
         pass  # already gone
     except BackendUnavailable as error:
         gr.Warning(str(error))
         return (gr.skip(),) * 5
     gr.Info("Conversation deleted.")
-    return fresh()
+    return fresh(request=request)

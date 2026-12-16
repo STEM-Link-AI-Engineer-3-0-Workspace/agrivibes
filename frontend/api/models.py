@@ -83,3 +83,12 @@ class Thread(ThreadSummary):
     """A whole conversation, oldest turn first."""
 
     history: list[Turn]
+
+
+class AuthSessionInfo(BaseModel):
+    """Minimal authenticated farmer session identity returned by GET /auth/me."""
+
+    authenticated: bool
+    user_id: str
+    session_id: str
+    expires_at: datetime

@@ -12,12 +12,14 @@ backend first (see README.md), then, in this repo:
     theme/         the theme, the CSS and the avatar
 """
 
+import json
 import logging
 
 import gradio as gr
 
 import settings
 from contracts import page
+from handlers import auth as auth_handlers
 from handlers import chat as chat_handlers
 from handlers import conversations
 from theme.theme import AVATAR, LAUNCH
@@ -46,6 +48,18 @@ def write_url(method: str) -> str:
 # Back and Forward change the URL without telling Gradio, so reload: on_load reads the URL again.
 RELOAD_ON_BACK = "() => { window.addEventListener('popstate', () => location.reload()); }"
 
+
+def submit_logout_form(url: str) -> str:
+    """Browser JS that submits a top-level POST form to `/auth/logout` so Set-Cookie clears in the browser."""
+    target = json.dumps(url)
+    return f"""() => {{
+        const form = document.createElement("form");
+        form.method = "POST";
+        form.action = {target};
+        document.body.appendChild(form);
+        form.submit();
+    }}"""
+
 with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
     # The open conversation's id. The URL is its source of truth; this copy is a hidden Textbox,
     # not gr.State, because gr.State never reaches the browser, and the JS below needs to read it.
@@ -55,55 +69,98 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
 
     with gr.Sidebar(width=280, elem_classes="app-sidebar"):
         gr.Markdown("### AgriVibe")
-        new = gr.Button("New chat", variant="primary", size="sm")
+        new = gr.Button("New chat", variant="primary", size="sm", visible=not settings.AUTH_ENABLED)
         threads = gr.Radio(
             label="Conversations", choices=[], container=False, elem_classes="app-threads",
-            visible=settings.BACKEND_MODE != "lesson2",
+            visible=settings.BACKEND_MODE != "lesson2" and not settings.AUTH_ENABLED,
         )
-        delete = gr.Button("Delete conversation", variant="stop", size="sm", visible=settings.BACKEND_MODE != "lesson2")
+        delete = gr.Button(
+            "Delete conversation",
+            variant="stop",
+            size="sm",
+            visible=settings.BACKEND_MODE != "lesson2" and not settings.AUTH_ENABLED,
+        )
         gr.Markdown(
             "Lesson 2: chat history stays in this page until you reload. Backend memory is lost on task replacement.",
             visible=settings.BACKEND_MODE == "lesson2",
         )
-        gr.Markdown(page.farmer(settings.FARMER_NAME, settings.FARMER_ID), elem_classes="app-farmer")
+        farmer_badge = gr.Markdown(
+            page.signed_out_farmer() if settings.AUTH_ENABLED else page.farmer(settings.FARMER_NAME, settings.FARMER_ID),
+            elem_classes="app-farmer",
+        )
+        sign_out = gr.Button("Sign out", variant="secondary", size="sm", visible=False)
 
     with gr.Column(scale=1, elem_classes="app-main"):  # the chat column, centred at a readable width
-        top = gr.Markdown(page.header(None, None, None), elem_classes="app-header")
         alert = gr.Markdown(visible=False, elem_classes="app-alert")
-        chat = gr.Chatbot(
-            show_label=False,
-            placeholder=page.greeting(settings.FARMER_NAME),
-            examples=[{"text": suggestion} for suggestion in settings.SUGGESTIONS],
-            buttons=["copy"],
-            feedback_options=("Like", "Dislike"),  # 👍/👎 → Langfuse user_feedback score (Lesson 3)
-            avatar_images=(None, AVATAR),
-            scale=1,  # with fill_height, the chat takes the height the other rows leave
-            elem_classes="app-chat",
-        )
-        box = gr.Textbox(
-            placeholder="Ask about your paddy field…",
-            show_label=False,
-            submit_btn=True,
-            max_lines=6,
-            elem_classes="app-composer",
-        )
+
+        with gr.Column(visible=settings.AUTH_ENABLED) as auth_gate:
+            auth_prompt = gr.Markdown(page.sign_in_prompt())
+            sign_in = gr.Button(
+                "Sign in with AgriVibe",
+                variant="primary",
+                link=page.login_url(settings.PUBLIC_API) or None,
+                visible=settings.AUTH_ENABLED,
+            )
+
+        with gr.Column(scale=1, visible=not settings.AUTH_ENABLED) as chat_area:
+            top = gr.Markdown(page.header(None, None, None), elem_classes="app-header")
+            chat = gr.Chatbot(
+                show_label=False,
+                placeholder=page.greeting("there" if settings.AUTH_ENABLED else settings.FARMER_NAME),
+                examples=[{"text": suggestion} for suggestion in settings.SUGGESTIONS],
+                buttons=["copy"],
+                feedback_options=("Like", "Dislike"),  # 👍/👎 → Langfuse user_feedback score (Lesson 3)
+                avatar_images=(None, AVATAR),
+                scale=1,  # with fill_height, the chat takes the height the other rows leave
+                elem_classes="app-chat",
+            )
+            box = gr.Textbox(
+                placeholder="Ask about your paddy field…",
+                show_label=False,
+                submit_btn=True,
+                max_lines=6,
+                elem_classes="app-composer",
+            )
 
     # What every handler that changes the open conversation returns, in this order.
     conversation = [chat, thread_id, turns, top, threads]
-    answer_event = {
-        "fn": chat_handlers.answer,
-        "inputs": [question, thread_id, turns],
-        "outputs": conversation,
-        "concurrency_limit": 10,  # Gradio's default is 1: a second tab would wait for the first one's answer
-        "show_progress": "hidden",  # the pending thought in the chat already shows the progress
-    }
+    auth_controls = [auth_gate, auth_prompt, chat_area, new, sign_out, farmer_badge]
 
     # Gradio's default overlay dims every output with "processing | 0.4s". Opening, starting and
     # deleting a conversation take well under a second, so these events show nothing while they run.
     quiet = {"show_progress": "hidden"}
 
-    # Opening the page settles the URL in place (a deleted thread drops out), adding no history.
-    demo.load(conversations.on_load, outputs=[alert, *conversation], **quiet).then(None, thread_id, js=write_url("replaceState"))
+    if settings.AUTH_ENABLED:
+        answer_event = {
+            "fn": auth_handlers.answer_authenticated,
+            "inputs": [question, thread_id, turns],
+            "outputs": [*auth_controls, *conversation],
+            "concurrency_limit": 10,
+            "show_progress": "hidden",
+        }
+        demo.load(
+            auth_handlers.load_authenticated_page,
+            outputs=[alert, *auth_controls, *conversation],
+            **quiet,
+        ).then(None, thread_id, js=write_url("replaceState"))
+        sign_out.click(
+            fn=None,
+            js=submit_logout_form(page.logout_url(settings.PUBLIC_API)),
+            queue=False,
+        )
+    else:
+        answer_event = {
+            "fn": chat_handlers.answer,
+            "inputs": [question, thread_id, turns],
+            "outputs": conversation,
+            "concurrency_limit": 10,  # Gradio's default is 1: a second tab would wait for the first one's answer
+            "show_progress": "hidden",  # the pending thought in the chat already shows the progress
+        }
+        # Opening the page settles the URL in place (a deleted thread drops out), adding no history.
+        demo.load(conversations.on_load, outputs=[alert, *conversation], **quiet).then(
+            None, thread_id, js=write_url("replaceState")
+        )
+
     # Every later change of conversation is a new history entry, so Back returns to it.
     thread_id.change(None, thread_id, js=write_url("pushState"))
     box.submit(chat_handlers.ask, [box, turns], [box, chat, question], queue=False).success(**answer_event)

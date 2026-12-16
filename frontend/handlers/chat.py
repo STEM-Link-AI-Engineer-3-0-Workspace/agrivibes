@@ -11,7 +11,7 @@ import gradio as gr
 
 import settings
 from api import client
-from api.client import BackendUnavailable, ConversationNotFound
+from api.client import AccessForbidden, AuthenticationRequired, BackendUnavailable, ConversationNotFound
 from api.models import Turn
 from contracts import messages
 from handlers.conversations import header_for, thread_list
@@ -22,8 +22,12 @@ logger.setLevel(logging.INFO)
 
 
 def log_turn(**fields) -> None:
-    """Writes one chat turn to the log as a single JSON line."""
-    logger.info(json.dumps({"event": "chat_turn", "farmer_id": settings.FARMER_ID, **fields}))
+    """Writes one chat turn to the log as a single JSON line without logging auth secrets."""
+    payload: dict = {"event": "chat_turn"}
+    if not settings.AUTH_ENABLED:
+        payload["farmer_id"] = settings.FARMER_ID
+    payload.update(fields)
+    logger.info(json.dumps(payload))
 
 
 def ask(text: str, turns: list[Turn]):
@@ -39,11 +43,46 @@ def suggest(turns: list[Turn], event: gr.SelectData):
     return ask(event.value["text"], turns)
 
 
-def answer(question: str, thread_id: str | None, turns: list[Turn]):
+def answer(
+    question: str,
+    thread_id: str | None,
+    turns: list[Turn],
+    request: gr.Request | None = None,
+    *,
+    raise_on_unauthenticated: bool = False,
+):
     """Sends the question to POST /chat and fills the chat, the header and the sidebar."""
     thread_id = thread_id or None  # the hidden textbox holds "" for a new conversation
+    cookie_header: str | None = None
+    if settings.AUTH_ENABLED:
+        from handlers.auth import extract_session_cookie
+
+        cookie_header = extract_session_cookie(request)
+        if cookie_header is None:
+            log_turn(thread_id=thread_id, status="unauthenticated")
+            if raise_on_unauthenticated:
+                raise AuthenticationRequired("Please sign in to continue.")
+            return (
+                messages.chat_messages([], failed=(question, "Please sign in to continue.")),
+                None,
+                [],
+                header_for([]),
+                thread_list(None),
+            )
+
     try:
-        reply = client.agrivibe.chat(question, thread_id)
+        if settings.AUTH_ENABLED:
+            reply = client.agrivibe.chat(question, thread_id, cookie_header=cookie_header)
+        else:
+            reply = client.agrivibe.chat(question, thread_id)
+    except AuthenticationRequired as error:
+        log_turn(thread_id=thread_id, status="unauthenticated")
+        if raise_on_unauthenticated:
+            raise
+        return messages.chat_messages([], failed=(question, str(error))), None, [], header_for([]), thread_list(None)
+    except AccessForbidden as error:
+        log_turn(thread_id=thread_id, status="forbidden")
+        return messages.chat_messages(turns, failed=(question, str(error))), None, turns, gr.skip(), gr.skip()
     except ConversationNotFound as error:
         log_turn(thread_id=thread_id, status="not_found")
         return messages.chat_messages([], failed=(question, str(error))), None, [], header_for([]), thread_list(None)
@@ -60,16 +99,28 @@ def answer(question: str, thread_id: str | None, turns: list[Turn]):
         specialists={name: "ok" if finding.ok else "no_data" for name, finding in reply.findings.items()},
     )
     turns = turns + [reply]
-    return messages.chat_messages(turns), reply.thread_id, turns, header_for(turns), thread_list(reply.thread_id)
+    return (
+        messages.chat_messages(turns),
+        reply.thread_id,
+        turns,
+        header_for(turns),
+        thread_list(reply.thread_id, request=request),
+    )
 
 
-def feedback(turns: list[Turn], event: gr.LikeData) -> None:
+def feedback(turns: list[Turn], event: gr.LikeData, request: gr.Request | None = None) -> None:
     """👍/👎 under an answer: send it to the backend for that turn's Langfuse trace (Lesson 3)."""
     n = messages.answer_turns(turns).get(event.index if isinstance(event.index, int) else event.index[0])
     if n is None or event.liked is None or not turns[n].trace_id:
         return  # a thought or a source, an undone vote, or a reply without tracing
     try:
-        client.agrivibe.feedback(turns[n].trace_id, positive=bool(event.liked))
+        if settings.AUTH_ENABLED:
+            from handlers.auth import extract_session_cookie
+
+            cookie_header = extract_session_cookie(request)
+            client.agrivibe.feedback(turns[n].trace_id, positive=bool(event.liked), cookie_header=cookie_header)
+        else:
+            client.agrivibe.feedback(turns[n].trace_id, positive=bool(event.liked))
     except BackendUnavailable as error:
         raise gr.Error(str(error), duration=4) from error
     log_turn(thread_id=None, status="feedback", trace_id=turns[n].trace_id, positive=bool(event.liked))
