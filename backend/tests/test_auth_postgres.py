@@ -24,6 +24,7 @@ _AUTH_INDEXES = frozenset(
         "auth_sessions_expires_at_idx",
         "auth_sessions_revoked_at_idx",
         "chat_threads_owner_user_id_idx",
+        "chat_threads_owner_updated_idx",
     }
 )
 

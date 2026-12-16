@@ -69,11 +69,16 @@ def test_setup_executes_unqualified_idempotent_ddl_and_partial_indexes():
     asyncio.run(store.setup())
 
     queries = [q for q, _ in pool.conn.executed]
-    assert len(queries) == 9
+    assert len(queries) == 14
     joined = "\n".join(queries)
     assert "CREATE TABLE IF NOT EXISTS auth_transactions" in joined
     assert "CREATE TABLE IF NOT EXISTS auth_sessions" in joined
     assert "CREATE TABLE IF NOT EXISTS chat_threads" in joined
+    assert "ALTER TABLE chat_threads" in joined
+    assert "ADD COLUMN IF NOT EXISTS title" in joined
+    assert "ADD COLUMN IF NOT EXISTS turn_count" in joined
+    assert "ADD COLUMN IF NOT EXISTS updated_at" in joined
+    assert "ADD COLUMN IF NOT EXISTS last_message_at" in joined
     assert "CREATE INDEX IF NOT EXISTS auth_transactions_expires_at_idx" in joined
     assert "CREATE INDEX IF NOT EXISTS auth_transactions_consumed_at_idx" in joined
     assert "WHERE consumed_at IS NOT NULL" in joined
@@ -82,6 +87,7 @@ def test_setup_executes_unqualified_idempotent_ddl_and_partial_indexes():
     assert "CREATE INDEX IF NOT EXISTS auth_sessions_revoked_at_idx" in joined
     assert "WHERE revoked_at IS NOT NULL" in joined
     assert "CREATE INDEX IF NOT EXISTS chat_threads_owner_user_id_idx" in joined
+    assert "CREATE INDEX IF NOT EXISTS chat_threads_owner_updated_idx" in joined
     # Unqualified table names so PostgreSQL search_path isolation works.
     assert "public." not in joined
 

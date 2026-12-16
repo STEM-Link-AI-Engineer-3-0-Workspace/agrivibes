@@ -40,10 +40,12 @@ from agrivibe.auth.store import (
     AuthCleanupResult,
     AuthSession,
     AuthStoreError,
+    ChatThreadRecord,
     ConsumedOAuthTransaction,
     CreatedAuthSession,
     OAuthTransactionRecord,
     PostgresAuthStore,
+    derive_thread_title,
     transaction_aad,
 )
 
@@ -53,6 +55,7 @@ __all__ = [
     "AuthSecretCipher",
     "AuthSession",
     "AuthStoreError",
+    "ChatThreadRecord",
     "CognitoAuthError",
     "CognitoJWKSError",
     "CognitoJWKSClient",
@@ -71,6 +74,7 @@ __all__ = [
     "build_authorize_url",
     "compute_s256_challenge",
     "decode_encryption_key",
+    "derive_thread_title",
     "exchange_authorization_code",
     "generate_code_verifier",
     "generate_nonce",
