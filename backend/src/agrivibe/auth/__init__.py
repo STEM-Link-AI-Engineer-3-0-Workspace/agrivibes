@@ -36,18 +36,35 @@ from agrivibe.auth.pkce import (
     generate_state,
     hash_token,
 )
+from agrivibe.auth.store import (
+    AuthCleanupResult,
+    AuthSession,
+    AuthStoreError,
+    ConsumedOAuthTransaction,
+    CreatedAuthSession,
+    OAuthTransactionRecord,
+    PostgresAuthStore,
+    transaction_aad,
+)
 
 __all__ = [
+    "AuthCleanupResult",
     "AuthCryptoError",
     "AuthSecretCipher",
+    "AuthSession",
+    "AuthStoreError",
     "CognitoAuthError",
     "CognitoJWKSError",
     "CognitoJWKSClient",
     "CognitoTokenExchangeError",
     "CognitoTokenVerificationError",
+    "ConsumedOAuthTransaction",
+    "CreatedAuthSession",
     "DecryptionError",
     "EncryptedValue",
     "InvalidEncryptionKeyError",
+    "OAuthTransactionRecord",
+    "PostgresAuthStore",
     "TokenExchangeResult",
     "UnknownKeyIdError",
     "VerifiedIDTokenClaims",
@@ -61,6 +78,7 @@ __all__ = [
     "generate_state",
     "hash_token",
     "parse_previous_keys_json",
+    "transaction_aad",
     "validate_key_id",
     "verify_id_token",
 ]

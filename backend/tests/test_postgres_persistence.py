@@ -1,18 +1,13 @@
 """PostgreSQL persistence test infrastructure and URL/schema safety guards (Phase 2.4a)."""
 
 import asyncio
-import os
-import re
-import shlex
 from types import SimpleNamespace
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
-from psycopg import sql
 from psycopg_pool import AsyncConnectionPool
 
 from agrivibe import main
@@ -26,117 +21,17 @@ from agrivibe.config import Settings
 from agrivibe.db.postgres import database_resources
 from agrivibe.service.chatting import ChatService
 from tests.fakes import FakeVectorStore, ScriptedChatModel, load_fake_fieldsat
-
-ALLOWED_TEST_DB_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-ALLOWED_TEST_DB_SCHEMES = frozenset({"postgres", "postgresql"})
-REQUIRED_TEST_DB_NAME = "agrivibe_test"
-TEST_SCHEMA_PATTERN = re.compile(r"^test_agrivibe_[0-9a-f]{12}$", re.ASCII)
-
-
-def validate_test_database_url(raw_url: str | None) -> str:
-    """Validate that TEST_DATABASE_URL points only to the dedicated local test database.
-
-    Never includes credentials or the full URL in raised error messages.
-    """
-    if raw_url is None or not raw_url.strip():
-        raise ValueError("TEST_DATABASE_URL must be a non-empty PostgreSQL URL.")
-
-    cleaned = raw_url.strip()
-    try:
-        parsed = urlsplit(cleaned)
-        _ = parsed.port  # Validates numeric port range when present.
-    except ValueError as error:
-        raise ValueError("TEST_DATABASE_URL is malformed.") from error
-
-    if parsed.scheme.lower() not in ALLOWED_TEST_DB_SCHEMES:
-        raise ValueError("TEST_DATABASE_URL must use the postgres:// or postgresql:// scheme.")
-
-    hostname = (parsed.hostname or "").lower()
-    if not hostname:
-        raise ValueError("TEST_DATABASE_URL must include a hostname.")
-    if hostname not in ALLOWED_TEST_DB_HOSTS:
-        raise ValueError(
-            "TEST_DATABASE_URL host is not allowed; only localhost, 127.0.0.1, and ::1 are permitted."
-        )
-
-    db_name = parsed.path.lstrip("/")
-    if not db_name or "/" in db_name:
-        raise ValueError("TEST_DATABASE_URL must specify a valid database name.")
-    if db_name != REQUIRED_TEST_DB_NAME:
-        raise ValueError(f"TEST_DATABASE_URL must target the dedicated '{REQUIRED_TEST_DB_NAME}' database.")
-
-    return cleaned
-
-
-def validate_test_schema_name(schema: str) -> str:
-    """Allow only fixture-generated test schema names matching test_agrivibe_<12 hex>."""
-    if not isinstance(schema, str) or not TEST_SCHEMA_PATTERN.fullmatch(schema):
-        raise ValueError("Refusing non-fixture schema name; expected 'test_agrivibe_<12 lowercase hex>'.")
-    return schema
-
-
-def _strip_search_path_options(raw_options: str) -> list[str]:
-    """Remove any existing search_path directives while preserving unrelated Postgres options."""
-    tokens = shlex.split(raw_options)
-    kept: list[str] = []
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        if token == "-c" and i + 1 < len(tokens) and tokens[i + 1].startswith("search_path="):
-            i += 2
-            continue
-        if token.startswith("-csearch_path=") or token.startswith("--search_path="):
-            i += 1
-            continue
-        kept.append(token)
-        i += 1
-    return kept
-
-
-def with_search_path(url: str, schema: str) -> str:
-    """Return a URL scoped to `schema` via `options=-csearch_path=<schema>`, preserving other params."""
-    valid_schema = validate_test_schema_name(schema)
-    parsed = urlsplit(url)
-    existing_params = parse_qsl(parsed.query, keep_blank_values=True)
-
-    other_params: list[tuple[str, str]] = []
-    preserved_tokens: list[str] = []
-    for key, value in existing_params:
-        if key == "options":
-            preserved_tokens.extend(_strip_search_path_options(value))
-        else:
-            other_params.append((key, value))
-
-    preserved_tokens.append(f"-csearch_path={valid_schema}")
-    merged_options = " ".join(preserved_tokens)
-    final_params = [*other_params, ("options", merged_options)]
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(final_params), parsed.fragment))
-
-
-@pytest.fixture
-def postgres_schema_url():
-    """Provision and tear down an isolated PostgreSQL schema for a single integration test."""
-    raw_url = os.getenv("TEST_DATABASE_URL")
-    if not raw_url:
-        pytest.skip("TEST_DATABASE_URL is not set; skipping PostgreSQL integration test.")
-
-    admin_url = validate_test_database_url(raw_url)
-    schema = validate_test_schema_name(f"test_agrivibe_{uuid4().hex[:12]}")
-    schema_created = False
-
-    try:
-        with psycopg.connect(admin_url, autocommit=True) as admin_conn:
-            admin_conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        schema_created = True
-        scoped_url = with_search_path(admin_url, schema)
-        yield scoped_url
-    finally:
-        if schema_created:
-            safe_schema = validate_test_schema_name(schema)
-            with psycopg.connect(admin_url, autocommit=True) as cleanup_conn:
-                cleanup_conn.execute(
-                    sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(safe_schema))
-                )
+from tests.postgres_helpers import (
+    ALLOWED_TEST_DB_HOSTS,
+    ALLOWED_TEST_DB_SCHEMES,
+    REQUIRED_TEST_DB_NAME,
+    TEST_SCHEMA_PATTERN,
+    _strip_search_path_options,
+    extract_test_schema as _extract_test_schema,
+    validate_test_database_url,
+    validate_test_schema_name,
+    with_search_path,
+)
 
 
 # --- Offline unit tests (no PostgreSQL server required) ---
@@ -154,6 +49,8 @@ def postgres_schema_url():
         "postgresql://user:secret-pw-123@127.0.0.1:notaport/agrivibe_test",
         "postgresql://user:secret-pw-123@127.0.0.1:5432",
         "postgresql://user:secret-pw-123@127.0.0.1:5432/",
+        "postgresql://user:secret-pw-123@127.0.0.1:5432//agrivibe_test",
+        "postgresql://user:secret-pw-123@127.0.0.1:5432///agrivibe_test",
         "postgresql://user:secret-pw-123@127.0.0.1:5432/agrivibe_test/extra",
         "postgresql:///agrivibe_test",
     ],
@@ -202,6 +99,88 @@ def test_rejects_compose_postgres_and_remote_hosts(disallowed_url):
 def test_rejects_non_test_database_names(wrong_db_url):
     with pytest.raises(ValueError, match="agrivibe_test") as exc_info:
         validate_test_database_url(wrong_db_url)
+    assert "secret-pw-123" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "override_url",
+    [
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?host=postgres",
+        "postgresql://agrivibe:secret-pw-123@localhost:5432/agrivibe_test?host=db.example.com",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?host=/var/run/postgresql",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?hostaddr=10.0.0.5",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?dbname=agrivibe",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?port=5433",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?service=prod",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?servicefile=/tmp/pg_service.conf",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?HOST=10.0.0.5",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?%64bname=agrivibe",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?sslmode=disable&hostaddr=10.0.0.5",
+    ],
+)
+def test_rejects_query_parameter_connection_overrides(override_url):
+    with pytest.raises(ValueError, match="query parameters") as exc_info:
+        validate_test_database_url(override_url)
+    err = str(exc_info.value)
+    assert "secret-pw-123" not in err
+    assert "10.0.0.5" not in err
+    assert "db.example.com" not in err
+
+
+@pytest.mark.parametrize(
+    "multi_host_url",
+    [
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432,db.example.com:5432/agrivibe_test",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1,db.example.com/agrivibe_test",
+    ],
+)
+def test_rejects_multi_host_authorities(multi_host_url):
+    with pytest.raises(ValueError) as exc_info:
+        validate_test_database_url(multi_host_url)
+    assert "secret-pw-123" not in str(exc_info.value)
+
+
+def test_accepts_safe_query_parameters_including_options():
+    safe_url = (
+        "postgresql://user:pw@127.0.0.1:5433/agrivibe_test"
+        "?sslmode=disable&connect_timeout=5&options=-cstatement_timeout%3D5000"
+    )
+    assert validate_test_database_url(safe_url) == safe_url
+
+
+@pytest.mark.parametrize(
+    "fragment_url",
+    [
+        "postgresql://127.0.0.1:5432/agrivibe_test#frag",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test#secret-frag",
+        "postgresql://127.0.0.1:5432/agrivibe_test#",
+        "postgresql://user:secret@127.0.0.1:5432/agrivibe_test#",
+    ],
+)
+def test_rejects_urls_with_fragments(fragment_url):
+    with pytest.raises(ValueError, match="fragment") as exc_info:
+        validate_test_database_url(fragment_url)
+    err = str(exc_info.value)
+    assert "secret-pw-123" not in err
+    assert "secret" not in err
+    assert "secret-frag" not in err
+
+
+def test_accepts_valid_url_without_fragment():
+    valid_url = "postgresql://agrivibe:pw@127.0.0.1:5432/agrivibe_test"
+    assert validate_test_database_url(valid_url) == valid_url
+
+
+@pytest.mark.parametrize(
+    "empty_key_url",
+    [
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?=foo",
+        "postgresql://agrivibe:secret-pw-123@127.0.0.1:5432/agrivibe_test?sslmode=disable&=bar",
+    ],
+)
+def test_rejects_empty_query_parameter_names(empty_key_url):
+    with pytest.raises(ValueError, match="empty query parameter") as exc_info:
+        validate_test_database_url(empty_key_url)
     assert "secret-pw-123" not in str(exc_info.value)
 
 
@@ -642,15 +621,6 @@ def test_low_level_adelete_thread_isolates_checkpoints(postgres_schema_url):
     asyncio.run(run())
 
 
-def _extract_test_schema(scoped_url: str) -> str:
-    params = dict(parse_qsl(urlsplit(scoped_url).query, keep_blank_values=True))
-    options = params.get("options", "")
-    for token in shlex.split(options):
-        if token.startswith("-csearch_path="):
-            return validate_test_schema_name(token.removeprefix("-csearch_path="))
-    raise AssertionError("Scoped URL did not contain a valid -csearch_path option.")
-
-
 @pytest.mark.postgres
 def test_migrations_created_in_test_schema_not_public(postgres_schema_url):
     """Verify Store and Checkpointer migrations coexist in the generated test schema, not public."""
@@ -700,7 +670,7 @@ def test_readyz_with_real_fastapi_lifespan_and_postgres(postgres_schema_url, mon
     async def fake_load_fieldsat(_url: str):
         return fieldsat
 
-    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None):
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None, farmer_lock=None):
         captured["checkpointer"] = checkpointer
         captured["store"] = store
         return SimpleNamespace(tag="real-pg-chat-service")
