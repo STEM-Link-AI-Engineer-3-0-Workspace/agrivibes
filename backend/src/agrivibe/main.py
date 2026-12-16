@@ -16,7 +16,8 @@ from agrivibe.auth.store import AuthStoreError, PostgresAuthStore
 from agrivibe.core.mcp import load_fieldsat
 from agrivibe.db.postgres import database_resources, probe_database
 from agrivibe.dependencies import build_chat_service, get_settings
-from agrivibe.service.farmer_lock import PerFarmerAsyncLock, PostgresFarmerLock
+from agrivibe.service.farmer_lock import PerFarmerAsyncLock, PoolLockBudget, PostgresFarmerLock
+from agrivibe.service.thread_lock import PerThreadAsyncLock, PostgresThreadLock
 
 # Print our own INFO lines, such as how long each rerank took. Libraries stay at WARNING.
 logging.basicConfig(format="%(levelname)s:     %(name)s: %(message)s")
@@ -140,7 +141,9 @@ async def lifespan(app: FastAPI):
     app.state.database_pool = None
     app.state.store = None
     app.state.checkpointer = None
+    app.state.lock_budget = None
     app.state.farmer_lock = None
+    app.state.thread_lock = None
     app.state.auth_store = None
     app.state.auth_http_client = None
     app.state.jwks_client = None
@@ -155,19 +158,28 @@ async def lifespan(app: FastAPI):
             pool, store, checkpointer = await resources.enter_async_context(
                 database_resources(settings.database_url.get_secret_value())
             )
-            farmer_lock = PostgresFarmerLock(pool)
+            lock_budget = PoolLockBudget(pool)
+            farmer_lock = PostgresFarmerLock(pool, lock_budget=lock_budget)
+            thread_lock = PostgresThreadLock(pool, lock_budget=lock_budget)
             app.state.database_pool = pool
             app.state.store = store
             app.state.checkpointer = checkpointer
+            app.state.lock_budget = lock_budget
             app.state.farmer_lock = farmer_lock
+            app.state.thread_lock = thread_lock
             resources.callback(setattr, app.state, "database_pool", None)
             resources.callback(setattr, app.state, "store", None)
             resources.callback(setattr, app.state, "checkpointer", None)
+            resources.callback(setattr, app.state, "lock_budget", None)
             resources.callback(setattr, app.state, "farmer_lock", None)
+            resources.callback(setattr, app.state, "thread_lock", None)
         else:
             farmer_lock = PerFarmerAsyncLock()
+            thread_lock = PerThreadAsyncLock()
             app.state.farmer_lock = farmer_lock
+            app.state.thread_lock = thread_lock
             resources.callback(setattr, app.state, "farmer_lock", None)
+            resources.callback(setattr, app.state, "thread_lock", None)
             logger.info("DATABASE_URL is not configured; /chat will use in-memory persistence.")
 
         if settings.auth_enabled:

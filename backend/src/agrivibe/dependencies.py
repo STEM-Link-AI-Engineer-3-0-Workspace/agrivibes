@@ -43,6 +43,7 @@ from agrivibe.service.answering import AnswerService
 from agrivibe.service.chatting import ChatService
 from agrivibe.service.farmer_lock import FarmerLock
 from agrivibe.service.knowledge import KnowledgeService
+from agrivibe.service.thread_lock import ThreadLock
 
 
 @lru_cache
@@ -186,6 +187,11 @@ def get_memory_store(request: Request) -> BaseStore:
 def get_farmer_lock(request: Request) -> FarmerLock | None:
     """Returns the shared per-farmer lock initialized during lifespan."""
     return getattr(request.app.state, "farmer_lock", None)
+
+
+def get_thread_lock(request: Request) -> ThreadLock | None:
+    """Returns the shared per-thread lock initialized during lifespan."""
+    return getattr(request.app.state, "thread_lock", None)
 
 
 def get_auth_store(request: Request) -> PostgresAuthStore:

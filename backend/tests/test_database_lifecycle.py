@@ -568,3 +568,143 @@ def test_readyz_returns_503_on_database_error_without_leaking_credentials(monkey
     assert SECRET_PASSWORD not in response.text
     assert SECRET_PASSWORD not in caplog.text
     assert type(error).__name__ in caplog.text
+
+
+# --- Phase 4.4.3.2: Shared PoolLockBudget & thread_lock lifecycle tests ---
+
+
+def test_lifespan_wires_shared_lock_budget_for_farmer_and_thread_locks_and_resets_on_shutdown(monkeypatch):
+    from agrivibe.dependencies import get_farmer_lock, get_thread_lock
+    from agrivibe.service.farmer_lock import PoolLockBudget, PostgresFarmerLock
+    from agrivibe.service.thread_lock import PostgresThreadLock
+
+    fake_pool = FakePool(conninfo=TEST_DB_URL, min_size=1, max_size=10, open=False, kwargs={})
+    fake_store = FakeLangGraphBackend(conn=fake_pool)
+    fake_checkpointer = FakeLangGraphBackend(conn=fake_pool)
+    fieldsat = asyncio.run(load_fake_fieldsat())
+    captured_farmer_lock = None
+
+    @asynccontextmanager
+    async def fake_db_resources(url: str):
+        async with fake_pool:
+            yield fake_pool, fake_store, fake_checkpointer
+
+    async def fake_load_fieldsat(url: str):
+        return fieldsat
+
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None, farmer_lock=None):
+        nonlocal captured_farmer_lock
+        captured_farmer_lock = farmer_lock
+        return SimpleNamespace(tag="chat")
+
+    monkeypatch.setattr(main, "get_settings", lambda: _settings(database_url=TEST_DB_URL))
+    monkeypatch.setattr(main, "database_resources", fake_db_resources)
+    monkeypatch.setattr(main, "load_fieldsat", fake_load_fieldsat)
+    monkeypatch.setattr(main, "build_chat_service", fake_build_chat_service)
+
+    test_app = FastAPI()
+
+    async def run():
+        async with main.lifespan(test_app):
+            budget = test_app.state.lock_budget
+            farmer_lock = test_app.state.farmer_lock
+            thread_lock = test_app.state.thread_lock
+
+            assert isinstance(budget, PoolLockBudget)
+            assert isinstance(farmer_lock, PostgresFarmerLock)
+            assert isinstance(thread_lock, PostgresThreadLock)
+            assert captured_farmer_lock is farmer_lock
+
+            # Both locks must share the exact same PoolLockBudget and PostgreSQL pool.
+            assert farmer_lock.lock_budget is budget
+            assert thread_lock.lock_budget is budget
+            assert budget.pool is fake_pool
+            assert farmer_lock._pool is fake_pool
+            assert thread_lock._pool is fake_pool
+
+            # Default pool (max_size=10) reserves 4 query connections alongside 3 thread + 3 farmer locks.
+            assert budget.max_thread_locks == 3
+            assert budget.max_farmer_locks == 3
+            assert budget.reserved_query_connections == 4
+
+            # Dependency getters return the initialized locks.
+            fake_req = SimpleNamespace(app=test_app)
+            assert get_farmer_lock(fake_req) is farmer_lock  # type: ignore[arg-type]
+            assert get_thread_lock(fake_req) is thread_lock  # type: ignore[arg-type]
+
+        assert fake_pool.exited is True
+        assert test_app.state.lock_budget is None
+        assert test_app.state.farmer_lock is None
+        assert test_app.state.thread_lock is None
+        assert test_app.state.database_pool is None
+
+    asyncio.run(run())
+
+
+def test_lifespan_in_memory_mode_initializes_per_thread_and_per_farmer_async_locks(monkeypatch):
+    from agrivibe.dependencies import get_farmer_lock, get_thread_lock
+    from agrivibe.service.farmer_lock import PerFarmerAsyncLock
+    from agrivibe.service.thread_lock import PerThreadAsyncLock
+
+    fieldsat = asyncio.run(load_fake_fieldsat())
+
+    async def fake_load_fieldsat(url: str):
+        return fieldsat
+
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None, farmer_lock=None):
+        return SimpleNamespace(tag="chat")
+
+    monkeypatch.setattr(main, "get_settings", lambda: _settings(database_url=None))
+    monkeypatch.setattr(main, "load_fieldsat", fake_load_fieldsat)
+    monkeypatch.setattr(main, "build_chat_service", fake_build_chat_service)
+
+    test_app = FastAPI()
+
+    async def run():
+        async with main.lifespan(test_app):
+            assert test_app.state.database_pool is None
+            assert test_app.state.lock_budget is None
+            assert isinstance(test_app.state.farmer_lock, PerFarmerAsyncLock)
+            assert isinstance(test_app.state.thread_lock, PerThreadAsyncLock)
+
+            fake_req = SimpleNamespace(app=test_app)
+            assert get_farmer_lock(fake_req) is test_app.state.farmer_lock  # type: ignore[arg-type]
+            assert get_thread_lock(fake_req) is test_app.state.thread_lock  # type: ignore[arg-type]
+
+        assert test_app.state.lock_budget is None
+        assert test_app.state.farmer_lock is None
+        assert test_app.state.thread_lock is None
+
+    asyncio.run(run())
+
+
+def test_lifespan_cleans_up_lock_budget_and_pool_when_startup_fails(monkeypatch):
+    fake_pool = FakePool(conninfo=TEST_DB_URL, min_size=1, max_size=10, open=False, kwargs={})
+    fake_store = FakeLangGraphBackend(conn=fake_pool)
+    fake_checkpointer = FakeLangGraphBackend(conn=fake_pool)
+
+    @asynccontextmanager
+    async def fake_db_resources(url: str):
+        async with fake_pool:
+            yield fake_pool, fake_store, fake_checkpointer
+
+    async def failing_load_fieldsat(url: str):
+        raise RuntimeError("fieldsat unavailable")
+
+    monkeypatch.setattr(main, "get_settings", lambda: _settings(database_url=TEST_DB_URL))
+    monkeypatch.setattr(main, "database_resources", fake_db_resources)
+    monkeypatch.setattr(main, "load_fieldsat", failing_load_fieldsat)
+
+    test_app = FastAPI()
+
+    async def run():
+        with pytest.raises(RuntimeError, match="fieldsat unavailable"):
+            async with main.lifespan(test_app):
+                pytest.fail("Should not enter app body when FieldSat startup fails")
+
+    asyncio.run(run())
+    assert fake_pool.exited is True
+    assert test_app.state.lock_budget is None
+    assert test_app.state.farmer_lock is None
+    assert test_app.state.thread_lock is None
+    assert test_app.state.database_pool is None

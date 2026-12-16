@@ -233,6 +233,11 @@ class PostgresFarmerLock:
         """Maximum concurrent PostgreSQL advisory-lock connections permitted by this lock instance."""
         return self._max_concurrent_locks
 
+    @property
+    def lock_budget(self) -> PoolLockBudget | None:
+        """The combined `PoolLockBudget` governing this lock, when configured."""
+        return self._lock_budget
+
     @asynccontextmanager
     async def acquire(self, user_id: str) -> AsyncIterator[None]:
         lock_key = farmer_advisory_lock_key(user_id)
