@@ -188,6 +188,7 @@ class Settings(BaseSettings):
     auth_cookie_same_site: Literal["lax", "strict", "none"] = "lax"
     auth_session_max_age: int = Field(default=3600, gt=0)
     auth_transaction_ttl: int = Field(default=600, gt=0)
+    auth_cleanup_interval_seconds: int = Field(default=300, gt=0, le=86400)
     # Authenticated encryption keys for OAuth transaction secrets at rest (required when AUTH_ENABLED=true).
     auth_encryption_key_id: str | None = None
     auth_encryption_key: SecretStr | None = None

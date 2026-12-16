@@ -1,5 +1,7 @@
+import asyncio
 import logging
-from contextlib import AsyncExitStack, asynccontextmanager
+import re
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 
 import httpx
 import psycopg
@@ -10,7 +12,7 @@ from psycopg_pool import PoolTimeout
 from agrivibe.api import ask, auth, chat, feedback, knowledge, memory
 from agrivibe.auth.cognito import DEFAULT_COGNITO_TIMEOUT_SECONDS, CognitoJWKSClient
 from agrivibe.auth.crypto import AuthSecretCipher
-from agrivibe.auth.store import PostgresAuthStore
+from agrivibe.auth.store import AuthStoreError, PostgresAuthStore
 from agrivibe.core.mcp import load_fieldsat
 from agrivibe.db.postgres import database_resources, probe_database
 from agrivibe.dependencies import build_chat_service, get_settings
@@ -20,6 +22,106 @@ from agrivibe.service.farmer_lock import PerFarmerAsyncLock, PostgresFarmerLock
 logging.basicConfig(format="%(levelname)s:     %(name)s: %(message)s")
 logging.getLogger("agrivibe").setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
+
+AUTH_CONSUMED_TRANSACTION_RETENTION_SECONDS = 3600
+AUTH_REVOKED_SESSION_RETENTION_SECONDS = 86400
+
+_OAUTH_CALLBACK_QUERY_RE = re.compile(r"(/auth/callback/?)\?[^\s]*")
+
+
+def redact_oauth_callback_text(text: str) -> str:
+    """Replace any query string on `/auth/callback?...` or `/auth/callback/?...` with `[REDACTED]`."""
+    if text.startswith("/auth/callback?"):
+        return "/auth/callback?[REDACTED]"
+    if text.startswith("/auth/callback/?"):
+        return "/auth/callback/?[REDACTED]"
+    return _OAUTH_CALLBACK_QUERY_RE.sub(r"\1?[REDACTED]", text)
+
+
+class OAuthCallbackRedactionFilter(logging.Filter):
+    """Logging filter that strips query parameters from `/auth/callback?...` and `/auth/callback/?...`."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str) and "/auth/callback" in record.msg and "?" in record.msg:
+                record.msg = redact_oauth_callback_text(record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_oauth_callback_text(arg)
+                    if isinstance(arg, str) and "/auth/callback" in arg and "?" in arg
+                    else arg
+                    for arg in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (
+                        redact_oauth_callback_text(v)
+                        if isinstance(v, str) and "/auth/callback" in v and "?" in v
+                        else v
+                    )
+                    for k, v in record.args.items()
+                }
+        except Exception:
+            # Never break logging if a third-party library emits an unexpected record shape.
+            pass
+        return True
+
+
+def install_oauth_callback_log_filter(target_logger: logging.Logger | None = None) -> None:
+    """Idempotently attach OAuthCallbackRedactionFilter to the Uvicorn access logger."""
+    access_logger = target_logger or logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, OAuthCallbackRedactionFilter) for f in access_logger.filters):
+        access_logger.addFilter(OAuthCallbackRedactionFilter())
+
+
+install_oauth_callback_log_filter()
+
+
+async def _run_auth_cleanup_loop(
+    auth_store: PostgresAuthStore,
+    *,
+    interval_seconds: float,
+    consumed_transaction_retention_seconds: int = AUTH_CONSUMED_TRANSACTION_RETENTION_SECONDS,
+    revoked_session_retention_seconds: int = AUTH_REVOKED_SESSION_RETENTION_SECONDS,
+) -> None:
+    """Sequentially clean up expired auth transactions and sessions on a fixed interval."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            result = await auth_store.cleanup_expired(
+                consumed_transaction_retention_seconds=consumed_transaction_retention_seconds,
+                revoked_session_retention_seconds=revoked_session_retention_seconds,
+            )
+            if result.transactions_deleted or result.sessions_deleted:
+                logger.info(
+                    "Periodic authentication cleanup removed %d expired transactions and %d expired sessions.",
+                    result.transactions_deleted,
+                    result.sessions_deleted,
+                )
+        except AuthStoreError:
+            logger.warning("Periodic authentication cleanup failed; will retry on next interval.")
+        except Exception as error:
+            logger.warning(
+                "Periodic authentication cleanup encountered unexpected %s; will retry on next interval.",
+                type(error).__name__,
+            )
+
+
+async def _stop_background_task(task: asyncio.Task[None], state: object, attr_name: str) -> None:
+    """Cancel and await a lifespan background task cleanly before closing database pools."""
+    try:
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    except Exception as error:
+        logger.warning(
+            "Background task %s ended with unexpected %s during shutdown.",
+            attr_name,
+            type(error).__name__,
+        )
+    finally:
+        setattr(state, attr_name, None)
 
 
 @asynccontextmanager
@@ -31,6 +133,9 @@ async def lifespan(app: FastAPI):
     FieldSat is always required: the app refuses to start if it cannot be reached,
     and any opened database pool is closed cleanly on failure or shutdown.
     """
+    # Re-ensure the redaction filter is attached in case a custom Uvicorn log config
+    # replaced logger filters after module import.
+    install_oauth_callback_log_filter()
     settings = get_settings()
     app.state.database_pool = None
     app.state.store = None
@@ -39,6 +144,7 @@ async def lifespan(app: FastAPI):
     app.state.auth_store = None
     app.state.auth_http_client = None
     app.state.jwks_client = None
+    app.state.auth_cleanup_task = None
 
     async with AsyncExitStack() as resources:
         store = None
@@ -92,6 +198,18 @@ async def lifespan(app: FastAPI):
             )
             app.state.jwks_client = jwks_client
             resources.callback(setattr, app.state, "jwks_client", None)
+
+            cleanup_task = asyncio.create_task(
+                _run_auth_cleanup_loop(
+                    auth_store,
+                    interval_seconds=settings.auth_cleanup_interval_seconds,
+                    consumed_transaction_retention_seconds=AUTH_CONSUMED_TRANSACTION_RETENTION_SECONDS,
+                    revoked_session_retention_seconds=AUTH_REVOKED_SESSION_RETENTION_SECONDS,
+                ),
+                name="auth-cleanup",
+            )
+            app.state.auth_cleanup_task = cleanup_task
+            resources.push_async_callback(_stop_background_task, cleanup_task, app.state, "auth_cleanup_task")
 
             logger.info("PostgreSQL authentication store and Cognito clients initialized.")
 
