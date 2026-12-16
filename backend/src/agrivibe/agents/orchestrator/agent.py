@@ -8,7 +8,7 @@ from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, re
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
 from agrivibe.agents.orchestrator.tools import make_specialist_tools, save_requirements
 from agrivibe.core.mcp import FieldSat, pick_tools
-from agrivibe.service.farmer_lock import PerFarmerAsyncLock
+from agrivibe.service.farmer_lock import FarmerLock
 
 
 def build_orchestrator(
@@ -22,7 +22,7 @@ def build_orchestrator(
     store: BaseStore | None = None,
     guardrails=(),
     fact_extractor: FarmerFactExtractor | None = None,
-    farmer_lock: PerFarmerAsyncLock | None = None,
+    farmer_lock: FarmerLock | None = None,
 ):
     """Builds the orchestrator: the one agent the farmer talks to.
 

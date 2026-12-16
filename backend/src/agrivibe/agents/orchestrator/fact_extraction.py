@@ -32,7 +32,7 @@ from agrivibe.agents.orchestrator.memory import (
     validate_evidenced_facts,
 )
 from agrivibe.core.guardrails import redact_phones
-from agrivibe.service.farmer_lock import PerFarmerAsyncLock
+from agrivibe.service.farmer_lock import FarmerLock, PerFarmerAsyncLock
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +328,7 @@ class FarmerFactExtractionMiddleware(AgentMiddleware):
     def __init__(
         self,
         fact_extractor: FarmerFactExtractor,
-        farmer_lock: PerFarmerAsyncLock | None = None,
+        farmer_lock: FarmerLock | None = None,
     ) -> None:
         super().__init__()
         self.fact_extractor = fact_extractor
