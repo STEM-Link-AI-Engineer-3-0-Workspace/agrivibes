@@ -10,6 +10,10 @@ from agrivibe.models.chat import ChatResponse
 from agrivibe.service.answering import current_turn
 
 
+class ThreadAccessDeniedError(PermissionError):
+    """Raised when an authenticated farmer attempts to access another farmer's thread."""
+
+
 def tools_called(messages: list[BaseMessage]) -> list[str]:
     """Lists the tools the orchestrator called, in order.
 
@@ -46,18 +50,36 @@ class ChatService:
         self.observability = observability
         self.tags = tags or []
 
-    async def chat(self, message: str, user_id: str, thread_id: str | None = None) -> ChatResponse:
+    async def chat(
+        self,
+        message: str,
+        user_id: str,
+        thread_id: str | None = None,
+        *,
+        enforce_thread_ownership: bool = False,
+    ) -> ChatResponse:
         """Sends one message to the orchestrator and returns its reply.
 
         Args:
             message: What the farmer wrote.
             user_id: Who wrote it. Keys the farmer's long-term memory.
             thread_id: The conversation to continue. A new one is started when empty.
+            enforce_thread_ownership: When True, verifies any existing checkpoint for `thread_id`
+                belongs to `user_id` before loading or modifying it.
 
         Returns:
             The reply, the tools the orchestrator called for it, and the saved requirements
             and findings.
         """
+        if enforce_thread_ownership and thread_id:
+            checkpointer = getattr(self.orchestrator, "checkpointer", None)
+            if checkpointer is not None:
+                checkpoint_tuple = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}})
+                if checkpoint_tuple is not None:
+                    owner = (checkpoint_tuple.metadata or {}).get("owner_user_id")
+                    if owner != user_id:
+                        raise ThreadAccessDeniedError("Access to this conversation thread is forbidden.")
+
         thread_id = thread_id or str(uuid4())
         trace_id, tracer = None, self.tracer
         if self.observability is not None:

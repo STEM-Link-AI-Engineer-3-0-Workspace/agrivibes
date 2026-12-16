@@ -9,10 +9,14 @@ class ChatRequest(BaseModel):
     """A message from the farmer to AgriVibe."""
 
     message: str = Field(min_length=1, max_length=2000)
-    user_id: str = Field(
+    user_id: str | None = Field(
+        default=None,
         min_length=1,
         max_length=100,
-        description="Who is asking. A real app takes this from the login; here the client sends it.",
+        description=(
+            "Farmer identifier. Required only when AUTH_ENABLED=false; when AUTH_ENABLED=true, "
+            "identity is derived exclusively from the verified session cookie."
+        ),
         examples=["farmer-001"],
     )
     thread_id: str | None = Field(

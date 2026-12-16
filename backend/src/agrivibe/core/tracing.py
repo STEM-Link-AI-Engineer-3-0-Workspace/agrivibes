@@ -117,13 +117,16 @@ def run_config(
         The config to pass to `invoke` or `ainvoke`.
     """
     config: RunnableConfig = {"configurable": {"thread_id": thread_id}, "run_name": name}
+    if user_id:
+        config["metadata"] = {"owner_user_id": user_id}
     if tracer is not None:
         config["callbacks"] = [tracer]
-        config["metadata"] = {"langfuse_session_id": thread_id}
+        metadata = config.setdefault("metadata", {})
+        metadata["langfuse_session_id"] = thread_id
         if user_id:
-            config["metadata"]["langfuse_user_id"] = user_id
+            metadata["langfuse_user_id"] = user_id
         if tags:
-            config["metadata"]["langfuse_tags"] = tags
+            metadata["langfuse_tags"] = tags
     return config
 
 
