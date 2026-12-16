@@ -75,6 +75,43 @@ def _validate_http_url(
     return scheme, parsed.netloc.lower(), hostname
 
 
+def _validate_postgres_url(value: str) -> None:
+    """Validate that DATABASE_URL is a syntactically valid PostgreSQL URL without exposing credentials."""
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("DATABASE_URL must be a valid PostgreSQL connection URL.")
+
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("DATABASE_URL must be a valid PostgreSQL connection URL.") from None
+
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("DATABASE_URL must specify a valid port.")
+
+    if parsed.scheme.lower() not in {"postgres", "postgresql"}:
+        raise ValueError("DATABASE_URL must use the postgres:// or postgresql:// scheme.")
+
+    hostport = parsed.netloc.rsplit("@", 1)[-1]
+    if not hostport or hostport.endswith(":"):
+        raise ValueError("DATABASE_URL must specify a valid host and port.")
+
+    hostname = (parsed.hostname or "").lower()
+    if not _is_valid_hostname(hostname):
+        raise ValueError("DATABASE_URL must include a valid hostname.")
+
+    if not parsed.path.startswith("/"):
+        raise ValueError("DATABASE_URL must specify a valid database name.")
+
+    db_name = parsed.path.removeprefix("/")
+    if not db_name or "/" in db_name:
+        raise ValueError("DATABASE_URL must specify a valid database name.")
+
+    if parsed.fragment:
+        raise ValueError("DATABASE_URL must not contain a URL fragment.")
+
+
 class Settings(BaseSettings):
     """Application settings, read from the environment or the `.env` file.
 
@@ -151,6 +188,10 @@ class Settings(BaseSettings):
     auth_cookie_same_site: Literal["lax", "strict", "none"] = "lax"
     auth_session_max_age: int = Field(default=3600, gt=0)
     auth_transaction_ttl: int = Field(default=600, gt=0)
+    # Authenticated encryption keys for OAuth transaction secrets at rest (required when AUTH_ENABLED=true).
+    auth_encryption_key_id: str | None = None
+    auth_encryption_key: SecretStr | None = None
+    auth_encryption_previous_keys: SecretStr | None = None
 
     @field_validator(
         "cognito_region",
@@ -158,6 +199,7 @@ class Settings(BaseSettings):
         "cognito_client_id",
         "cognito_domain",
         "cognito_redirect_uri",
+        "auth_encryption_key_id",
         mode="before",
     )
     @classmethod
@@ -167,7 +209,7 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("cognito_client_secret", mode="before")
+    @field_validator("cognito_client_secret", "auth_encryption_key", "auth_encryption_previous_keys", "database_url", mode="before")
     @classmethod
     def _empty_secret_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
@@ -214,19 +256,59 @@ class Settings(BaseSettings):
         if self.cognito_redirect_uri is not None:
             _validate_http_url(self.cognito_redirect_uri, "COGNITO_REDIRECT_URI", require_path=True)
 
+        if (
+            self.auth_encryption_key_id is not None
+            or self.auth_encryption_key is not None
+            or self.auth_encryption_previous_keys is not None
+        ):
+            from agrivibe.auth.crypto import (
+                InvalidEncryptionKeyError,
+                decode_encryption_key,
+                parse_previous_keys_json,
+                validate_key_id,
+            )
+
+            if self.auth_encryption_key_id is not None:
+                try:
+                    validate_key_id(self.auth_encryption_key_id)
+                except InvalidEncryptionKeyError as error:
+                    raise ValueError(f"AUTH_ENCRYPTION_KEY_ID is invalid: {error}") from None
+
+            if self.auth_encryption_key is not None:
+                try:
+                    decode_encryption_key(self.auth_encryption_key.get_secret_value())
+                except InvalidEncryptionKeyError as error:
+                    raise ValueError(f"AUTH_ENCRYPTION_KEY is invalid: {error}") from None
+
+            previous_keys: dict[str, bytes] = {}
+            if self.auth_encryption_previous_keys is not None:
+                try:
+                    previous_keys = parse_previous_keys_json(self.auth_encryption_previous_keys.get_secret_value())
+                except InvalidEncryptionKeyError as error:
+                    raise ValueError(str(error)) from None
+
+            if self.auth_encryption_key_id is not None and self.auth_encryption_key_id in previous_keys:
+                raise ValueError("AUTH_ENCRYPTION_KEY_ID must not conflict with AUTH_ENCRYPTION_PREVIOUS_KEYS.")
+
         if not self.auth_enabled:
             return self
 
         required_fields = (
+            ("DATABASE_URL", self.database_url),
             ("COGNITO_REGION", self.cognito_region),
             ("COGNITO_USER_POOL_ID", self.cognito_user_pool_id),
             ("COGNITO_CLIENT_ID", self.cognito_client_id),
             ("COGNITO_DOMAIN", self.cognito_domain),
             ("COGNITO_REDIRECT_URI", self.cognito_redirect_uri),
+            ("AUTH_ENCRYPTION_KEY_ID", self.auth_encryption_key_id),
+            ("AUTH_ENCRYPTION_KEY", self.auth_encryption_key),
         )
         missing = [env_name for env_name, val in required_fields if not val]
         if missing:
             raise ValueError(f"AUTH_ENABLED=true requires: {', '.join(missing)}.")
+
+        assert self.database_url is not None
+        _validate_postgres_url(self.database_url.get_secret_value())
 
         assert self.cognito_redirect_uri is not None
         redirect_scheme, redirect_netloc, _redirect_host = _validate_http_url(

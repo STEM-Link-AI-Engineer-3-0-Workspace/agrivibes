@@ -17,6 +17,17 @@ from agrivibe.auth.cognito import (
     exchange_authorization_code,
     verify_id_token,
 )
+from agrivibe.auth.crypto import (
+    AuthCryptoError,
+    AuthSecretCipher,
+    DecryptionError,
+    EncryptedValue,
+    InvalidEncryptionKeyError,
+    UnknownKeyIdError,
+    decode_encryption_key,
+    parse_previous_keys_json,
+    validate_key_id,
+)
 from agrivibe.auth.pkce import (
     compute_s256_challenge,
     generate_code_verifier,
@@ -27,20 +38,29 @@ from agrivibe.auth.pkce import (
 )
 
 __all__ = [
+    "AuthCryptoError",
+    "AuthSecretCipher",
     "CognitoAuthError",
     "CognitoJWKSError",
     "CognitoJWKSClient",
     "CognitoTokenExchangeError",
     "CognitoTokenVerificationError",
+    "DecryptionError",
+    "EncryptedValue",
+    "InvalidEncryptionKeyError",
     "TokenExchangeResult",
+    "UnknownKeyIdError",
     "VerifiedIDTokenClaims",
     "build_authorize_url",
     "compute_s256_challenge",
+    "decode_encryption_key",
     "exchange_authorization_code",
     "generate_code_verifier",
     "generate_nonce",
     "generate_opaque_token",
     "generate_state",
     "hash_token",
+    "parse_previous_keys_json",
+    "validate_key_id",
     "verify_id_token",
 ]

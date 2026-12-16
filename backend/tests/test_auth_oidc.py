@@ -47,6 +47,7 @@ def _make_settings(*, client_secret: str | None = None) -> Settings:
         _env_file=None,
         openai_api_key="test-openai-key",
         pinecone_api_key="test-pinecone-key",
+        database_url="postgresql://agrivibe:test-pw@127.0.0.1:5432/agrivibe",
         auth_enabled=True,
         cognito_region=REGION,
         cognito_user_pool_id=POOL_ID,
@@ -56,6 +57,8 @@ def _make_settings(*, client_secret: str | None = None) -> Settings:
         cognito_redirect_uri=REDIRECT_URI,
         auth_public_origin="http://localhost:8000",
         auth_frontend_url="http://localhost:7860",
+        auth_encryption_key_id="k1",
+        auth_encryption_key=base64.urlsafe_b64encode(bytes(range(32))).decode("ascii"),
     )
 
 

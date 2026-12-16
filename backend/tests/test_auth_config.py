@@ -1,9 +1,14 @@
 """Unit tests for Case 4 Phase 3.3b.2a: Cognito authentication configuration and validation."""
 
+import base64
+
 import pytest
 from pydantic import SecretStr, ValidationError
 
 from agrivibe.config import Settings
+
+_TEST_ENC_KEY_1 = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii")
+_TEST_ENC_KEY_0 = base64.urlsafe_b64encode(bytes(range(32, 64))).decode("ascii")
 
 _BASE_REQUIRED = {
     "_env_file": None,
@@ -13,6 +18,7 @@ _BASE_REQUIRED = {
 
 _VALID_AUTH_ENABLED = {
     **_BASE_REQUIRED,
+    "database_url": "postgresql://agrivibe:test-db-pw@127.0.0.1:5432/agrivibe",
     "auth_enabled": True,
     "cognito_region": "ap-southeast-2",
     "cognito_user_pool_id": "ap-southeast-2_TestPool1",
@@ -25,6 +31,8 @@ _VALID_AUTH_ENABLED = {
     "auth_cookie_same_site": "lax",
     "auth_session_max_age": 3600,
     "auth_transaction_ttl": 600,
+    "auth_encryption_key_id": "k1",
+    "auth_encryption_key": _TEST_ENC_KEY_1,
 }
 
 
@@ -37,12 +45,20 @@ def test_auth_disabled_works_without_cognito_settings(monkeypatch):
         "COGNITO_CLIENT_SECRET",
         "COGNITO_DOMAIN",
         "COGNITO_REDIRECT_URI",
+        "DATABASE_URL",
+        "AUTH_ENCRYPTION_KEY_ID",
+        "AUTH_ENCRYPTION_KEY",
+        "AUTH_ENCRYPTION_PREVIOUS_KEYS",
     ):
         monkeypatch.delenv(env_var, raising=False)
 
     settings = Settings(**_BASE_REQUIRED)
 
     assert settings.auth_enabled is False
+    assert settings.database_url is None
+    assert settings.auth_encryption_key_id is None
+    assert settings.auth_encryption_key is None
+    assert settings.auth_encryption_previous_keys is None
     assert settings.cognito_region is None
     assert settings.cognito_user_pool_id is None
     assert settings.cognito_client_id is None
@@ -84,11 +100,14 @@ def test_auth_enabled_accepts_confidential_client_secret_and_masks_it():
 @pytest.mark.parametrize(
     ("missing_field", "expected_env"),
     [
+        ("database_url", "DATABASE_URL"),
         ("cognito_region", "COGNITO_REGION"),
         ("cognito_user_pool_id", "COGNITO_USER_POOL_ID"),
         ("cognito_client_id", "COGNITO_CLIENT_ID"),
         ("cognito_domain", "COGNITO_DOMAIN"),
         ("cognito_redirect_uri", "COGNITO_REDIRECT_URI"),
+        ("auth_encryption_key_id", "AUTH_ENCRYPTION_KEY_ID"),
+        ("auth_encryption_key", "AUTH_ENCRYPTION_KEY"),
     ],
 )
 def test_auth_enabled_rejects_missing_required_cognito_fields(missing_field, expected_env):
@@ -285,3 +304,97 @@ def test_prefixed_cookie_names_require_secure_cookie(prefixed_name):
 def test_invalid_auth_cookie_names_are_rejected(bad_name):
     with pytest.raises(ValidationError, match="AUTH_COOKIE_NAME"):
         Settings(**{**_BASE_REQUIRED, "auth_cookie_name": bad_name})
+
+
+# --- Encryption key configuration tests ---
+
+
+def test_valid_active_and_previous_encryption_keys_are_accepted_and_masked():
+    prev_json = f'{{"k0": "{_TEST_ENC_KEY_0}"}}'
+    settings = Settings(
+        **{
+            **_VALID_AUTH_ENABLED,
+            "auth_encryption_previous_keys": prev_json,
+        }
+    )
+    assert settings.auth_encryption_key_id == "k1"
+    assert isinstance(settings.auth_encryption_key, SecretStr)
+    assert isinstance(settings.auth_encryption_previous_keys, SecretStr)
+    assert _TEST_ENC_KEY_1 not in repr(settings)
+    assert _TEST_ENC_KEY_0 not in repr(settings)
+    assert _TEST_ENC_KEY_1 not in settings.model_dump_json()
+    assert _TEST_ENC_KEY_0 not in settings.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_error"),
+    [
+        ({"auth_encryption_key": "not!valid@base64"}, "AUTH_ENCRYPTION_KEY"),
+        (
+            {"auth_encryption_key": base64.urlsafe_b64encode(b"too-short-key").decode("ascii")},
+            "32 bytes",
+        ),
+        ({"auth_encryption_previous_keys": "{not-valid-json"}, "valid JSON"),
+        (
+            {
+                "auth_encryption_previous_keys": f'{{"k0": "{base64.urlsafe_b64encode(b"short").decode("ascii")}"}}'
+            },
+            "32 bytes",
+        ),
+        (
+            {
+                "auth_encryption_previous_keys": f'{{"k0": "{_TEST_ENC_KEY_0}", "k0": "{_TEST_ENC_KEY_1}"}}'
+            },
+            "Duplicate key ID",
+        ),
+        (
+            {"auth_encryption_previous_keys": f'{{"k1": "{_TEST_ENC_KEY_0}"}}'},
+            "must not conflict",
+        ),
+    ],
+)
+def test_invalid_encryption_key_configs_are_rejected_without_leaking_secrets(overrides, expected_error):
+    with pytest.raises(ValidationError, match=expected_error) as exc_info:
+        Settings(**{**_VALID_AUTH_ENABLED, **overrides})
+    err = str(exc_info.value)
+    assert _TEST_ENC_KEY_1 not in err
+    assert _TEST_ENC_KEY_0 not in err
+
+
+@pytest.mark.parametrize(
+    "valid_db_url",
+    [
+        "postgresql://agrivibe:pw@postgres:5432/agrivibe",
+        "postgres://agrivibe:pw@127.0.0.1:5432/agrivibe?sslmode=disable",
+        "postgresql://agrivibe:pw@[::1]:5432/agrivibe",
+        "postgresql://agrivibe:pw@db.example.com/agrivibe",
+    ],
+)
+def test_auth_enabled_accepts_valid_postgres_database_urls(valid_db_url):
+    settings = Settings(**{**_VALID_AUTH_ENABLED, "database_url": valid_db_url})
+    assert settings.database_url is not None
+
+
+@pytest.mark.parametrize(
+    ("bad_db_url", "expected_error"),
+    [
+        ("sqlite:///agrivibe.db", "postgres:// or postgresql://"),
+        ("mysql://dbuser:super-db-secret@localhost:3306/agrivibe", "postgres:// or postgresql://"),
+        ("postgresql://dbuser:super-db-secret@localhost:99999/agrivibe", "valid PostgreSQL"),
+        ("postgresql://dbuser:super-db-secret@localhost:0/agrivibe", "valid port"),
+        ("postgresql://dbuser:super-db-secret@localhost:/agrivibe", "valid host and port"),
+        ("postgresql://dbuser:super-db-secret@:5432/agrivibe", "valid hostname"),
+        ("postgresql://dbuser:super-db-secret@localhost:5432", "valid database name"),
+        ("postgresql://dbuser:super-db-secret@localhost:5432/", "valid database name"),
+        ("postgresql://dbuser:super-db-secret@localhost:5432//agrivibe", "valid database name"),
+        ("postgresql://dbuser:super-db-secret@localhost:5432///agrivibe", "valid database name"),
+        ("postgresql://dbuser:super-db-secret@localhost:5432/agrivibe/extra", "valid database name"),
+        ("postgresql://dbuser:super-db-secret@localhost:5432/agrivibe#frag", "fragment"),
+    ],
+)
+def test_auth_enabled_rejects_invalid_database_urls_without_leaking_credentials(bad_db_url, expected_error):
+    with pytest.raises(ValidationError, match=expected_error) as exc_info:
+        Settings(**{**_VALID_AUTH_ENABLED, "database_url": bad_db_url})
+    err = str(exc_info.value)
+    assert "super-db-secret" not in err
+    assert "dbuser" not in err
