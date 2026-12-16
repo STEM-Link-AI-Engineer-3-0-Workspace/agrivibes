@@ -5,8 +5,9 @@ functions with fakes through app.dependency_overrides.
 """
 
 from functools import lru_cache
+from typing import Annotated
 
-from fastapi import Request
+from fastapi import Depends, HTTPException, Request, status
 from langchain_pinecone import PineconeVectorStore
 from langfuse.langchain import CallbackHandler
 from langgraph.checkpoint.memory import InMemorySaver
@@ -25,6 +26,7 @@ from agrivibe.agents.orchestrator.fact_extraction import LLMFarmerFactExtractor
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT as ORCHESTRATOR_PROMPT
 from agrivibe.agents.weather import build_weather_agent
 from agrivibe.agents.weather.prompts import SYSTEM_PROMPT as WEATHER_PROMPT
+from agrivibe.auth.store import AuthSession, AuthStoreError, PostgresAuthStore
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import (
     advisory_guardrails,
@@ -39,6 +41,7 @@ from agrivibe.core.tracing import Observability, create_observability, create_tr
 from agrivibe.db.vectorstore import create_vector_store
 from agrivibe.service.answering import AnswerService
 from agrivibe.service.chatting import ChatService
+from agrivibe.service.farmer_lock import FarmerLock
 from agrivibe.service.knowledge import KnowledgeService
 
 
@@ -104,6 +107,7 @@ def build_chat_service(
     fieldsat: FieldSat,
     checkpointer: Checkpointer = None,
     store: BaseStore | None = None,
+    farmer_lock: FarmerLock | None = None,
 ) -> ChatService:
     """Builds the specialists and the orchestrator that calls them.
 
@@ -157,6 +161,7 @@ def build_chat_service(
             if settings.moderation else None,
         ), *prompt_tracing(settings, "agrivibe-orchestrator", fieldsat.prompt(ORCHESTRATOR_PROMPT))],
         fact_extractor=fact_extractor,
+        farmer_lock=farmer_lock,
     )
     tags = [f"guardrails:{'on' if settings.guardrails else 'off'}"]
     return ChatService(orchestrator, observability=get_observability(), tags=tags)
@@ -165,3 +170,72 @@ def build_chat_service(
 def get_chat_service(request: Request) -> ChatService:
     """Returns the chat service the lifespan built at startup."""
     return request.app.state.chat_service
+
+
+def get_memory_store(request: Request) -> BaseStore:
+    """Returns the persistent LangGraph Store, or 503 if unavailable."""
+    store = getattr(request.app.state, "store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Memory storage is unavailable.",
+        )
+    return store
+
+
+def get_farmer_lock(request: Request) -> FarmerLock | None:
+    """Returns the shared per-farmer lock initialized during lifespan."""
+    return getattr(request.app.state, "farmer_lock", None)
+
+
+def get_auth_store(request: Request) -> PostgresAuthStore:
+    """Returns the initialized PostgreSQL authentication store, or 503 if unavailable."""
+    auth_store = getattr(request.app.state, "auth_store", None)
+    if auth_store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is unavailable.",
+        )
+    return auth_store
+
+
+async def get_current_session(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    auth_store: Annotated[PostgresAuthStore, Depends(get_auth_store)],
+) -> AuthSession:
+    """Validates the configured session cookie and returns the active AuthSession."""
+    raw_token = request.cookies.get(settings.auth_cookie_name)
+    if not raw_token or not raw_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+
+    try:
+        session = await auth_store.get_session(raw_token)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        ) from None
+    except AuthStoreError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is unavailable.",
+        ) from None
+
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+
+    return session
+
+
+async def get_current_farmer(
+    session: Annotated[AuthSession, Depends(get_current_session)],
+) -> str:
+    """Returns the verified farmer subject (`sub`) from the authenticated session."""
+    return session.user_id

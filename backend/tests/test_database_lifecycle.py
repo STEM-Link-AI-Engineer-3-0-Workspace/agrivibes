@@ -1,9 +1,11 @@
 """Mocked unit tests for Case 4 Phase 2.3: PostgreSQL pool lifecycle and /readyz."""
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import httpx
 import psycopg
 import pytest
 from fastapi import FastAPI
@@ -12,12 +14,15 @@ from psycopg.rows import dict_row
 from psycopg_pool import PoolTimeout
 
 from agrivibe import main
+from agrivibe.auth.cognito import DEFAULT_COGNITO_TIMEOUT_SECONDS, CognitoJWKSClient
+from agrivibe.auth.store import AuthStoreError, PostgresAuthStore
 from agrivibe.config import Settings
 from agrivibe.db import postgres
 from tests.fakes import load_fake_fieldsat
 
 SECRET_PASSWORD = "ultra-secret-db-password-9876"
 TEST_DB_URL = f"postgresql://agrivibe:{SECRET_PASSWORD}@postgres:5432/agrivibe"
+TEST_AUTH_ENC_KEY = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii")
 
 
 class FakePool:
@@ -84,6 +89,29 @@ def _settings(*, database_url: str | None = TEST_DB_URL) -> Settings:
         openai_api_key="test-key",
         pinecone_api_key="test-key",
         database_url=database_url,
+    )
+
+
+def _auth_enabled_settings(*, database_url: str = TEST_DB_URL) -> Settings:
+    return Settings(
+        _env_file=None,
+        openai_api_key="test-key",
+        pinecone_api_key="test-key",
+        database_url=database_url,
+        auth_enabled=True,
+        cognito_region="ap-southeast-2",
+        cognito_user_pool_id="ap-southeast-2_TestPool1",
+        cognito_client_id="test-client-id-123",
+        cognito_domain="https://agrivibe-test.auth.ap-southeast-2.amazoncognito.com",
+        cognito_redirect_uri="http://localhost:8000/auth/callback",
+        auth_public_origin="http://localhost:8000",
+        auth_frontend_url="http://localhost:7860",
+        auth_cookie_secure=False,
+        auth_cookie_same_site="lax",
+        auth_session_max_age=3600,
+        auth_transaction_ttl=600,
+        auth_encryption_key_id="k1",
+        auth_encryption_key=TEST_AUTH_ENC_KEY,
     )
 
 
@@ -199,7 +227,7 @@ def test_lifespan_injects_store_and_checkpointer_and_cleans_up_on_shutdown(monke
     async def fake_load_fieldsat(url: str):
         return fieldsat
 
-    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None):
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None, farmer_lock=None):
         captured_build_args["checkpointer"] = checkpointer
         captured_build_args["store"] = store
         return SimpleNamespace(tag="fake-chat-service")
@@ -216,6 +244,9 @@ def test_lifespan_injects_store_and_checkpointer_and_cleans_up_on_shutdown(monke
             assert test_app.state.database_pool is fake_pool
             assert test_app.state.store is fake_store
             assert test_app.state.checkpointer is fake_checkpointer
+            assert test_app.state.auth_store is None
+            assert test_app.state.auth_http_client is None
+            assert test_app.state.jwks_client is None
             assert captured_build_args["checkpointer"] is fake_checkpointer
             assert captured_build_args["store"] is fake_store
             assert test_app.state.chat_service.tag == "fake-chat-service"
@@ -276,7 +307,7 @@ def test_lifespan_without_database_url_uses_in_memory_fallback(monkeypatch):
     async def fake_load_fieldsat(url: str):
         return fieldsat
 
-    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None):
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None, farmer_lock=None):
         captured_build_args["checkpointer"] = checkpointer
         captured_build_args["store"] = store
         return SimpleNamespace(tag="in-memory-chat-service")
@@ -294,9 +325,200 @@ def test_lifespan_without_database_url_uses_in_memory_fallback(monkeypatch):
             assert test_app.state.database_pool is None
             assert test_app.state.store is None
             assert test_app.state.checkpointer is None
+            assert test_app.state.auth_store is None
+            assert test_app.state.auth_http_client is None
+            assert test_app.state.jwks_client is None
             assert captured_build_args == {"checkpointer": None, "store": None}
 
     asyncio.run(run())
+
+
+def test_lifespan_initializes_auth_store_when_auth_enabled_and_cleans_up_on_shutdown(monkeypatch):
+    fake_pool = FakePool(conninfo=TEST_DB_URL, min_size=1, max_size=10, open=False, kwargs={})
+    fake_store = FakeLangGraphBackend(conn=fake_pool)
+    fake_checkpointer = FakeLangGraphBackend(conn=fake_pool)
+    fieldsat = asyncio.run(load_fake_fieldsat())
+    startup_order: list[str] = []
+
+    @asynccontextmanager
+    async def fake_db_resources(url: str):
+        assert url == TEST_DB_URL
+        startup_order.append("db")
+        async with fake_pool:
+            yield fake_pool, fake_store, fake_checkpointer
+
+    async def fake_load_fieldsat(url: str):
+        # Auth store setup must complete before FieldSat is loaded.
+        assert any("CREATE TABLE IF NOT EXISTS auth_transactions" in sql for sql in fake_pool.executed_sql)
+        assert any("CREATE TABLE IF NOT EXISTS auth_sessions" in sql for sql in fake_pool.executed_sql)
+        startup_order.append("fieldsat")
+        return fieldsat
+
+    def fake_build_chat_service(settings, fs, *, checkpointer=None, store=None, farmer_lock=None):
+        return SimpleNamespace(tag="auth-enabled-chat-service")
+
+    monkeypatch.setattr(main, "get_settings", lambda: _auth_enabled_settings())
+    monkeypatch.setattr(main, "database_resources", fake_db_resources)
+    monkeypatch.setattr(main, "load_fieldsat", fake_load_fieldsat)
+    monkeypatch.setattr(main, "build_chat_service", fake_build_chat_service)
+
+    test_app = FastAPI()
+
+    async def run():
+        async with main.lifespan(test_app):
+            assert startup_order == ["db", "fieldsat"]
+            assert isinstance(test_app.state.auth_store, PostgresAuthStore)
+            assert test_app.state.auth_store._pool is fake_pool
+            assert isinstance(test_app.state.auth_http_client, httpx.AsyncClient)
+            assert test_app.state.auth_http_client.follow_redirects is False
+            assert test_app.state.auth_http_client.timeout.connect == 5.0
+            assert test_app.state.auth_http_client.timeout.read == DEFAULT_COGNITO_TIMEOUT_SECONDS
+            assert test_app.state.auth_http_client.is_closed is False
+            assert isinstance(test_app.state.jwks_client, CognitoJWKSClient)
+            assert test_app.state.jwks_client._http_client is test_app.state.auth_http_client
+            assert test_app.state.database_pool is fake_pool
+            assert test_app.state.store is fake_store
+            assert test_app.state.checkpointer is fake_checkpointer
+            assert fake_pool.entered is True
+            assert fake_pool.exited is False
+            live_http_client = test_app.state.auth_http_client
+
+        assert fake_pool.exited is True
+        assert live_http_client.is_closed is True
+        assert test_app.state.auth_store is None
+        assert test_app.state.auth_http_client is None
+        assert test_app.state.jwks_client is None
+        assert test_app.state.database_pool is None
+        assert test_app.state.store is None
+        assert test_app.state.checkpointer is None
+
+    asyncio.run(run())
+
+
+def test_lifespan_fails_when_auth_enabled_without_database_pool(monkeypatch):
+    fieldsat_called = False
+
+    async def unexpected_fieldsat(url: str):
+        nonlocal fieldsat_called
+        fieldsat_called = True
+        return None
+
+    fake_settings = SimpleNamespace(
+        database_url=None,
+        auth_enabled=True,
+        fieldsat_url="http://fieldsat:8001/mcp",
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(main, "load_fieldsat", unexpected_fieldsat)
+
+    test_app = FastAPI()
+
+    async def run():
+        with pytest.raises(RuntimeError, match="Authentication requires an initialized PostgreSQL pool"):
+            async with main.lifespan(test_app):
+                pytest.fail("Should not yield when authentication lacks a PostgreSQL pool")
+
+    asyncio.run(run())
+    assert fieldsat_called is False
+    assert test_app.state.database_pool is None
+    assert test_app.state.store is None
+    assert test_app.state.checkpointer is None
+    assert test_app.state.auth_store is None
+
+
+def test_lifespan_cleans_up_state_and_pool_when_auth_store_setup_fails(monkeypatch):
+    fake_pool = FakePool(conninfo=TEST_DB_URL, min_size=1, max_size=10, open=False, kwargs={})
+    fake_pool.probe_error = psycopg.OperationalError(f"auth setup failed for {TEST_DB_URL}")
+    fake_store = FakeLangGraphBackend(conn=fake_pool)
+    fake_checkpointer = FakeLangGraphBackend(conn=fake_pool)
+    fieldsat_called = False
+
+    @asynccontextmanager
+    async def fake_db_resources(url: str):
+        async with fake_pool:
+            yield fake_pool, fake_store, fake_checkpointer
+
+    async def unexpected_fieldsat(url: str):
+        nonlocal fieldsat_called
+        fieldsat_called = True
+        return None
+
+    monkeypatch.setattr(main, "get_settings", lambda: _auth_enabled_settings())
+    monkeypatch.setattr(main, "database_resources", fake_db_resources)
+    monkeypatch.setattr(main, "load_fieldsat", unexpected_fieldsat)
+
+    test_app = FastAPI()
+
+    async def run():
+        with pytest.raises(AuthStoreError, match="Authentication schema setup failed") as exc_info:
+            async with main.lifespan(test_app):
+                pytest.fail("Should not yield when PostgresAuthStore.setup() fails")
+        assert SECRET_PASSWORD not in str(exc_info.value)
+
+    asyncio.run(run())
+    assert fieldsat_called is False
+    assert fake_pool.entered is True
+    assert fake_pool.exited is True
+    assert test_app.state.auth_store is None
+    assert test_app.state.auth_http_client is None
+    assert test_app.state.jwks_client is None
+    assert test_app.state.database_pool is None
+    assert test_app.state.store is None
+    assert test_app.state.checkpointer is None
+
+
+def test_lifespan_closes_auth_http_client_and_pool_when_jwks_init_fails(monkeypatch):
+    fake_pool = FakePool(conninfo=TEST_DB_URL, min_size=1, max_size=10, open=False, kwargs={})
+    fake_store = FakeLangGraphBackend(conn=fake_pool)
+    fake_checkpointer = FakeLangGraphBackend(conn=fake_pool)
+    created_http_clients: list[httpx.AsyncClient] = []
+    fieldsat_called = False
+
+    @asynccontextmanager
+    async def fake_db_resources(url: str):
+        async with fake_pool:
+            yield fake_pool, fake_store, fake_checkpointer
+
+    real_async_client = httpx.AsyncClient
+
+    def tracking_async_client(*args, **kwargs):
+        client = real_async_client(*args, **kwargs)
+        created_http_clients.append(client)
+        return client
+
+    def failing_jwks_from_settings(settings, *, http_client):
+        raise RuntimeError("JWKS client init failed")
+
+    async def unexpected_fieldsat(url: str):
+        nonlocal fieldsat_called
+        fieldsat_called = True
+        return None
+
+    monkeypatch.setattr(main, "get_settings", lambda: _auth_enabled_settings())
+    monkeypatch.setattr(main, "database_resources", fake_db_resources)
+    monkeypatch.setattr(main.httpx, "AsyncClient", tracking_async_client)
+    monkeypatch.setattr(main.CognitoJWKSClient, "from_settings", staticmethod(failing_jwks_from_settings))
+    monkeypatch.setattr(main, "load_fieldsat", unexpected_fieldsat)
+
+    test_app = FastAPI()
+
+    async def run():
+        with pytest.raises(RuntimeError, match="JWKS client init failed"):
+            async with main.lifespan(test_app):
+                pytest.fail("Should not yield when CognitoJWKSClient initialization fails")
+
+    asyncio.run(run())
+    assert fieldsat_called is False
+    assert len(created_http_clients) == 1
+    assert created_http_clients[0].is_closed is True
+    assert fake_pool.entered is True
+    assert fake_pool.exited is True
+    assert test_app.state.auth_store is None
+    assert test_app.state.auth_http_client is None
+    assert test_app.state.jwks_client is None
+    assert test_app.state.database_pool is None
+    assert test_app.state.store is None
+    assert test_app.state.checkpointer is None
 
 
 def test_readyz_returns_200_when_database_probe_succeeds(monkeypatch):
