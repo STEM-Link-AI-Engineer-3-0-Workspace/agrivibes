@@ -1,13 +1,16 @@
 from types import SimpleNamespace
 
 import gradio as gr
+import httpx
 import pytest
 
 import app
+import settings
 from api import client
-from api.client import BackendUnavailable, ConversationNotFound
+from api.client import AgriVibeClient, AuthenticationRequired, BackendUnavailable, ConversationNotFound
 from api.models import ChatReply, Finding, Source, Thread, ThreadSummary, Turn
 from contracts import messages
+from handlers import auth as auth_handlers
 from handlers import chat, conversations
 
 UPDATED = "2026-11-01T10:00:24Z"
@@ -241,3 +244,139 @@ def test_feedback_on_a_thought_or_an_untraced_reply_sends_nothing(fake):
     chat.feedback(turns, like(0))
 
     assert fake_client.calls == []
+
+
+# Authenticated sidebar refresh regressions (Phase 4.4.4.3.2A)
+
+
+def test_authenticated_chat_404_forwards_cookie_to_refresh_sidebar(monkeypatch):
+    monkeypatch.setattr(settings, "AUTH_ENABLED", True)
+    monkeypatch.setattr(settings, "BACKEND_MODE", "fullstack")
+    seen_threads_cookies: list[str | None] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/chat":
+            return httpx.Response(404, json={"detail": "Conversation not found."})
+        if req.url.path == "/threads":
+            seen_threads_cookies.append(req.headers.get("cookie"))
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "thread_id": "thread-remaining",
+                        "title": "Remaining chat",
+                        "updated_at": UPDATED,
+                        "turns": 1,
+                    }
+                ],
+            )
+        raise AssertionError(f"Unexpected {req.method} {req.url.path}")
+
+    monkeypatch.setattr(
+        client,
+        "agrivibe",
+        AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True),
+    )
+    req = SimpleNamespace(cookies={"agrivibe_session": "alice-tok"}, headers={}, query_params={})
+
+    res = auth_handlers.answer_authenticated("Hi", "deleted-thread", [TURN], request=req)
+    chat_msgs, tid, new_turns, _header, threads_radio = res[7:]
+
+    assert seen_threads_cookies == ["agrivibe_session=alice-tok"]
+    assert "no longer exists" in chat_msgs[-1]["content"]
+    assert tid is None and new_turns == []
+    assert threads_radio.visible is True
+    assert threads_radio.value is None
+    assert threads_radio.choices == [("Remaining chat", "thread-remaining")]
+
+
+def test_authenticated_chat_404_propagates_401_from_sidebar_refresh(monkeypatch):
+    monkeypatch.setattr(settings, "AUTH_ENABLED", True)
+    monkeypatch.setattr(settings, "BACKEND_MODE", "fullstack")
+    seen_calls: list[tuple[str, str, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_calls.append((req.method, req.url.path, req.headers.get("cookie")))
+        if req.url.path == "/chat":
+            return httpx.Response(404, json={"detail": "Conversation not found."})
+        if req.url.path == "/threads":
+            return httpx.Response(401, json={"detail": "Authentication required."})
+        raise AssertionError(f"Unexpected {req.method} {req.url.path}")
+
+    monkeypatch.setattr(
+        client,
+        "agrivibe",
+        AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True),
+    )
+    req = SimpleNamespace(cookies={"agrivibe_session": "expired-tok"}, headers={}, query_params={})
+
+    with pytest.raises(AuthenticationRequired):
+        chat.answer("Hi", "deleted-thread", [TURN], request=req, raise_on_unauthenticated=True)
+    assert seen_calls == [
+        ("POST", "/chat", "agrivibe_session=expired-tok"),
+        ("GET", "/threads", "agrivibe_session=expired-tok"),
+    ]
+
+    seen_calls.clear()
+    res = auth_handlers.answer_authenticated("Hi", "deleted-thread", [TURN], request=req)
+    assert seen_calls == [
+        ("POST", "/chat", "agrivibe_session=expired-tok"),
+        ("GET", "/threads", "agrivibe_session=expired-tok"),
+    ]
+    assert res[0].visible is True  # auth_gate visible
+    assert "expired" in res[1].value.lower()
+    assert res[2].visible is False  # chat_area hidden
+    assert res[4].visible is False  # delete hidden
+    assert res[11].visible is False  # threads hidden
+
+
+def test_authenticated_chat_success_propagates_401_from_sidebar_refresh(monkeypatch):
+    monkeypatch.setattr(settings, "AUTH_ENABLED", True)
+    monkeypatch.setattr(settings, "BACKEND_MODE", "fullstack")
+    seen_calls: list[tuple[str, str, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_calls.append((req.method, req.url.path, req.headers.get("cookie")))
+        if req.url.path == "/chat":
+            return httpx.Response(
+                200,
+                json={
+                    "message": "Should I spray?",
+                    "answer": "Wait for rain to clear.",
+                    "tools_called": [],
+                    "requirements": None,
+                    "findings": {},
+                    "seconds": 0.2,
+                    "trace_id": None,
+                    "thread_id": "thread-1",
+                },
+            )
+        if req.url.path == "/threads":
+            return httpx.Response(401, json={"detail": "Authentication required."})
+        raise AssertionError(f"Unexpected {req.method} {req.url.path}")
+
+    monkeypatch.setattr(
+        client,
+        "agrivibe",
+        AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True),
+    )
+    req = SimpleNamespace(cookies={"agrivibe_session": "just-expired-tok"}, headers={}, query_params={})
+
+    with pytest.raises(AuthenticationRequired):
+        chat.answer("Should I spray?", None, [], request=req, raise_on_unauthenticated=True)
+    assert seen_calls == [
+        ("POST", "/chat", "agrivibe_session=just-expired-tok"),
+        ("GET", "/threads", "agrivibe_session=just-expired-tok"),
+    ]
+
+    seen_calls.clear()
+    res = auth_handlers.answer_authenticated("Should I spray?", None, [], request=req)
+    assert seen_calls == [
+        ("POST", "/chat", "agrivibe_session=just-expired-tok"),
+        ("GET", "/threads", "agrivibe_session=just-expired-tok"),
+    ]
+    assert res[0].visible is True  # auth_gate visible
+    assert "expired" in res[1].value.lower()
+    assert res[2].visible is False  # chat_area hidden
+    assert res[4].visible is False  # delete hidden
+    assert res[11].visible is False  # threads hidden

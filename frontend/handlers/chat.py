@@ -85,7 +85,13 @@ def answer(
         return messages.chat_messages(turns, failed=(question, str(error))), None, turns, gr.skip(), gr.skip()
     except ConversationNotFound as error:
         log_turn(thread_id=thread_id, status="not_found")
-        return messages.chat_messages([], failed=(question, str(error))), None, [], header_for([]), thread_list(None)
+        return (
+            messages.chat_messages([], failed=(question, str(error))),
+            None,
+            [],
+            header_for([]),
+            thread_list(None, request=request, raise_on_unauthenticated=raise_on_unauthenticated),
+        )
     except BackendUnavailable as error:
         log_turn(thread_id=thread_id, status="error", error=repr(error.__cause__))
         return messages.chat_messages(turns, failed=(question, str(error))), thread_id, turns, gr.skip(), gr.skip()
@@ -104,7 +110,7 @@ def answer(
         reply.thread_id,
         turns,
         header_for(turns),
-        thread_list(reply.thread_id, request=request),
+        thread_list(reply.thread_id, request=request, raise_on_unauthenticated=raise_on_unauthenticated),
     )
 
 
