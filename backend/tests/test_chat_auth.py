@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
+import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
+from psycopg_pool import PoolTimeout
 
 from agrivibe.agents.advisory import build_advisory_agent
 from agrivibe.agents.farm_context import build_farm_context_agent
@@ -21,15 +25,17 @@ from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
 from agrivibe.agents.orchestrator.memory import FarmerContext
 from agrivibe.agents.weather import build_weather_agent
-from agrivibe.api.chat import router as chat_router
+from agrivibe.api.chat import _sync_thread_metadata, router as chat_router
 from agrivibe.auth.crypto import AuthSecretCipher
 from agrivibe.auth.pkce import hash_token
-from agrivibe.auth.store import AuthSession, PostgresAuthStore
+from agrivibe.auth.store import AuthSession, AuthStoreError, PostgresAuthStore
 from agrivibe.config import Settings
 from agrivibe.db.postgres import database_resources
 from agrivibe.dependencies import get_chat_service, get_settings
 from agrivibe.models.chat import ChatResponse
 from agrivibe.service.chatting import ChatService
+from agrivibe.service.farmer_lock import PoolLockBudget, PostgresFarmerLock
+from agrivibe.service.thread_lock import PerThreadAsyncLock, PostgresThreadLock
 from tests.fakes import FakeVectorStore, ScriptedChatModel, load_fake_fieldsat
 
 _TEST_ENC_KEY = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii")
@@ -97,6 +103,8 @@ class _FakeAuthStore:
     def __init__(self) -> None:
         self._sessions: dict[str, tuple[AuthSession, bool]] = {}
         self._thread_owners: dict[str, str] = {}
+        self.turn_updates: list[dict[str, object]] = []
+        self.record_turn_error: Exception | None = None
 
     def add(self, raw_token: str, *, user_id: str, expires_in_seconds: int = 3600, revoked: bool = False) -> AuthSession:
         now = datetime.now(UTC)
@@ -122,16 +130,38 @@ class _FakeAuthStore:
         owner = self._thread_owners.setdefault(thread_id, user_id)
         return owner == user_id
 
+    async def record_thread_turn(
+        self,
+        *,
+        thread_id: str,
+        user_id: str,
+        first_message: str | None = None,
+        turn_count: int | None = None,
+    ):
+        if self.record_turn_error is not None:
+            raise self.record_turn_error
+        self.turn_updates.append(
+            {
+                "thread_id": thread_id,
+                "user_id": user_id,
+                "first_message": first_message,
+                "turn_count": turn_count,
+            }
+        )
+        return None
+
 
 def _build_app(
     *,
     auth_enabled: bool,
     chat_service: object,
-    auth_store: _FakeAuthStore | None = None,
+    auth_store: object | None = None,
+    thread_lock: object | None = None,
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(chat_router)
     app.state.auth_store = auth_store
+    app.state.thread_lock = thread_lock
     app.dependency_overrides[get_settings] = lambda: _settings(auth_enabled=auth_enabled)
     app.dependency_overrides[get_chat_service] = lambda: chat_service
     return app
@@ -513,5 +543,350 @@ def test_concurrent_thread_claim_allows_one_owner_and_returns_403_to_loser(postg
                     "/chat", json={"message": "Loser retry.", "thread_id": contested_thread}
                 )
                 assert retry_loser.status_code == 403
+
+    asyncio.run(run())
+
+
+# --- Phase 4.4.3.3.2: POST /chat thread locking & metadata integration tests ---
+
+
+def test_chat_lock_timeout_and_db_error_return_409_and_503_without_running_chat():
+    class _FailingLock:
+        def __init__(self, error: Exception):
+            self._error = error
+
+        @asynccontextmanager
+        async def acquire(self, thread_id: str):
+            raise self._error
+            yield  # pragma: no cover
+
+    for exc, expected_status in (
+        (TimeoutError("lock busy"), 409),
+        (psycopg.OperationalError("db down secret-pw"), 503),
+        (PoolTimeout("pool exhausted secret-pw"), 503),
+    ):
+        auth_store = _FakeAuthStore()
+        auth_store.add("tok-1", user_id="sub-farmer-1")
+        chat_service = _RecordingChatService()
+        app = _build_app(
+            auth_enabled=True,
+            chat_service=chat_service,
+            auth_store=auth_store,
+            thread_lock=_FailingLock(exc),
+        )
+        client = TestClient(app, cookies={"agrivibe_session": "tok-1"})
+        res = client.post("/chat", json={"message": "Hello", "thread_id": "t-busy"})
+        assert res.status_code == expected_status
+        assert "secret-pw" not in res.text
+        assert chat_service.calls == []
+        assert auth_store.turn_updates == []
+
+
+def test_chat_failed_execution_does_not_update_metadata_and_releases_thread_lock():
+    class _ExplodingChatService:
+        async def chat(self, message, user_id, thread_id=None, *, enforce_thread_ownership=False):
+            raise RuntimeError("simulated model outage")
+
+    auth_store = _FakeAuthStore()
+    auth_store.add("tok-1", user_id="sub-farmer-1")
+    thread_lock = PerThreadAsyncLock()
+    app = _build_app(
+        auth_enabled=True,
+        chat_service=_ExplodingChatService(),
+        auth_store=auth_store,
+        thread_lock=thread_lock,
+    )
+    client = TestClient(app, cookies={"agrivibe_session": "tok-1"}, raise_server_exceptions=False)
+    res = client.post("/chat", json={"message": "Hello", "thread_id": "t-err"})
+    assert res.status_code == 500
+    assert auth_store.turn_updates == []
+    assert thread_lock.active_lock_count == 0
+
+
+def test_chat_metadata_and_checkpoint_failures_do_not_break_200_or_fallback_to_increment(caplog):
+    class _FakeCheckpointer:
+        def __init__(self, *, cp_tuple=None, error: Exception | None = None):
+            self._cp_tuple = cp_tuple
+            self._error = error
+
+        async def aget_tuple(self, config):
+            if self._error is not None:
+                raise self._error
+            return self._cp_tuple
+
+    # Case 1: Checkpoint retrieval fails after successful chat -> logs warning, skips record_thread_turn, returns 200.
+    auth_store_1 = _FakeAuthStore()
+    auth_store_1.add("tok-1", user_id="sub-1")
+    svc_1 = _RecordingChatService()
+    svc_1.orchestrator = SimpleNamespace(checkpointer=_FakeCheckpointer(error=RuntimeError("cp-secret-fail")))  # type: ignore[attr-defined]
+    app_1 = _build_app(auth_enabled=True, chat_service=svc_1, auth_store=auth_store_1, thread_lock=PerThreadAsyncLock())
+
+    with caplog.at_level("WARNING", logger="agrivibe.api.chat"):
+        res_1 = TestClient(app_1, cookies={"agrivibe_session": "tok-1"}).post(
+            "/chat", json={"message": "My secret paddy note"}
+        )
+    assert res_1.status_code == 200
+    assert res_1.json()["answer"] == "Recorded reply."
+    assert auth_store_1.turn_updates == []
+    assert "cp-secret-fail" not in caplog.text
+    assert "My secret paddy note" not in caplog.text
+
+    # Case 2: record_thread_turn raises AuthStoreError after successful chat -> logs sanitized warning, returns 200.
+    caplog.clear()
+    cp_ok = SimpleNamespace(
+        metadata={"owner_user_id": "sub-2"},
+        checkpoint={
+            "channel_values": {
+                "messages": [
+                    HumanMessage(content="Original opening question"),
+                    AIMessage(content="Answer 1"),
+                ]
+            }
+        },
+    )
+    auth_store_2 = _FakeAuthStore()
+    auth_store_2.add("tok-2", user_id="sub-2")
+    auth_store_2.record_turn_error = AuthStoreError("db metadata write failed")
+    svc_2 = _RecordingChatService()
+    svc_2.orchestrator = SimpleNamespace(checkpointer=_FakeCheckpointer(cp_tuple=cp_ok))  # type: ignore[attr-defined]
+    app_2 = _build_app(auth_enabled=True, chat_service=svc_2, auth_store=auth_store_2, thread_lock=PerThreadAsyncLock())
+
+    with caplog.at_level("WARNING", logger="agrivibe.api.chat"):
+        res_2 = TestClient(app_2, cookies={"agrivibe_session": "tok-2"}).post(
+            "/chat", json={"message": "Follow-up message", "thread_id": "t-meta-err"}
+        )
+    assert res_2.status_code == 200
+    assert "Failed to persist conversation metadata (AuthStoreError)." in caplog.text
+
+
+def test_sync_thread_metadata_counts_only_completed_turns_recovers_earliest_title_and_is_idempotent():
+    # Checkpoint has 1 completed turn followed by 1 interrupted/incomplete turn (no AI reply).
+    cp_mixed = SimpleNamespace(
+        checkpoint={
+            "channel_values": {
+                "messages": [
+                    HumanMessage(content="First farmer question about Kurunegala"),
+                    AIMessage(content="First complete answer."),
+                    HumanMessage(content="Interrupted second question"),
+                ]
+            }
+        }
+    )
+
+    class _StaticCheckpointer:
+        async def aget_tuple(self, config):
+            return cp_mixed
+
+    auth_store = _FakeAuthStore()
+
+    async def run():
+        await _sync_thread_metadata(
+            auth_store=auth_store,  # type: ignore[arg-type]
+            checkpointer=_StaticCheckpointer(),
+            thread_id="t-idemp",
+            user_id="sub-1",
+        )
+        await _sync_thread_metadata(
+            auth_store=auth_store,  # type: ignore[arg-type]
+            checkpointer=_StaticCheckpointer(),
+            thread_id="t-idemp",
+            user_id="sub-1",
+        )
+
+    asyncio.run(run())
+    assert len(auth_store.turn_updates) == 2
+    for call in auth_store.turn_updates:
+        assert call["turn_count"] == 1
+        assert call["first_message"] == "First farmer question about Kurunegala"
+
+
+def test_chat_releases_thread_lock_on_cancellation():
+    started = asyncio.Event()
+
+    class _BlockingChatService:
+        async def chat(self, message, user_id, thread_id=None, *, enforce_thread_ownership=False):
+            started.set()
+            await asyncio.Future()
+
+    async def run():
+        auth_store = _FakeAuthStore()
+        auth_store.add("tok-c", user_id="sub-cancel")
+        thread_lock = PerThreadAsyncLock()
+        app = _build_app(
+            auth_enabled=True,
+            chat_service=_BlockingChatService(),
+            auth_store=auth_store,
+            thread_lock=thread_lock,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost:8000",
+            cookies={"agrivibe_session": "tok-c"},
+        ) as client:
+            task = asyncio.create_task(client.post("/chat", json={"message": "Wait", "thread_id": "t-cancel"}))
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert thread_lock.active_lock_count == 0
+        assert auth_store.turn_updates == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_postgres_chat_updates_metadata_preserves_original_title_and_serializes_same_thread(postgres_schema_url):
+    """Real PG 17: authenticated /chat updates metadata, recovers Turn 1 title on retry, and serializes same-thread calls."""
+
+    async def run():
+        suffix = uuid4().hex[:8]
+        farmer_id = f"cognito-sub-meta-{suffix}"
+        thread_id = f"thread-meta-{suffix}"
+        cipher = AuthSecretCipher(active_key_id="k1", active_key=bytes(range(32)))
+
+        async with database_resources(postgres_schema_url, min_size=2, max_size=6) as (pool, store, checkpointer):
+            budget = PoolLockBudget(pool)
+            farmer_lock = PostgresFarmerLock(pool, lock_budget=budget)
+            thread_lock = PostgresThreadLock(pool, lock_budget=budget)
+
+            auth_store = PostgresAuthStore(pool, cipher)
+            await auth_store.setup()
+            sess = await auth_store.create_session(user_id=farmer_id, max_age_seconds=3600)
+
+            fieldsat = await load_fake_fieldsat()
+            model = ScriptedChatModel(
+                replies=[
+                    AIMessage(content="Reply 1."),
+                    AIMessage(content="Reply 2."),
+                    AIMessage(content="Reply 3."),
+                ]
+            )
+            orchestrator = build_orchestrator(
+                model,
+                fieldsat,
+                build_weather_agent(ScriptedChatModel(replies=[]), fieldsat),
+                build_farm_context_agent(ScriptedChatModel(replies=[]), fieldsat),
+                build_fieldoracle_agent(ScriptedChatModel(replies=[]), FakeVectorStore()),
+                build_advisory_agent(ScriptedChatModel(replies=[])),
+                checkpointer=checkpointer,
+                store=store,
+                farmer_lock=farmer_lock,
+            )
+            app = _build_app(
+                auth_enabled=True,
+                chat_service=ChatService(orchestrator),
+                auth_store=auth_store,
+                thread_lock=thread_lock,
+            )
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://localhost:8000",
+                cookies={"agrivibe_session": sess.raw_token},
+            ) as client:
+                # Turn 1: simulate Turn 1 metadata write failing -> title stays default, HTTP 200 still returned.
+                orig_record = auth_store.record_thread_turn
+
+                async def fail_once(**kwargs):
+                    raise AuthStoreError("transient metadata failure")
+
+                auth_store.record_thread_turn = fail_once  # type: ignore[method-assign]
+                r1 = await client.post(
+                    "/chat",
+                    json={"message": "My Kurunegala paddy field is yellowing", "thread_id": thread_id},
+                )
+                assert r1.status_code == 200
+                meta_after_t1 = await auth_store.get_thread(thread_id=thread_id, user_id=farmer_id)
+                assert meta_after_t1 is not None
+                assert meta_after_t1.title == "New conversation"
+                assert meta_after_t1.turn_count == 0
+
+                # Restore metadata writer and send 2 concurrent turns on the same thread -> serialized,
+                # Turn 1 title recovered from checkpoint, authoritative turn_count == 3.
+                auth_store.record_thread_turn = orig_record  # type: ignore[method-assign]
+                r2, r3 = await asyncio.gather(
+                    client.post("/chat", json={"message": "Follow-up A", "thread_id": thread_id}),
+                    client.post("/chat", json={"message": "Follow-up B", "thread_id": thread_id}),
+                )
+                assert r2.status_code == 200
+                assert r3.status_code == 200
+
+            meta_final = await auth_store.get_thread(thread_id=thread_id, user_id=farmer_id)
+            assert meta_final is not None
+            assert meta_final.title == "My Kurunegala paddy field is yellowing"
+            assert meta_final.turn_count == 3
+            assert meta_final.last_message_at is not None
+            assert meta_final.updated_at >= meta_final.created_at
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_postgres_different_threads_execute_concurrently_within_shared_lock_budget(postgres_schema_url):
+    """Real PG 17: two distinct threads run concurrently inside PostgresThreadLock under shared PoolLockBudget."""
+
+    async def run():
+        suffix = uuid4().hex[:8]
+        farmer_id = f"cognito-sub-par-{suffix}"
+        thread_1 = f"thread-par-1-{suffix}"
+        thread_2 = f"thread-par-2-{suffix}"
+        cipher = AuthSecretCipher(active_key_id="k1", active_key=bytes(range(32)))
+
+        both_running = asyncio.Event()
+        active_count = 0
+        max_active = 0
+
+        class _BarrierChatService:
+            async def chat(self, message, user_id, thread_id=None, *, enforce_thread_ownership=False):
+                nonlocal active_count, max_active
+                active_count += 1
+                max_active = max(max_active, active_count)
+                if active_count >= 2:
+                    both_running.set()
+                try:
+                    await asyncio.wait_for(both_running.wait(), timeout=3.0)
+                    return ChatResponse(
+                        message=message,
+                        user_id=user_id,
+                        thread_id=thread_id or "t",
+                        answer="Parallel reply.",
+                        tools_called=[],
+                        requirements=None,
+                        findings={},
+                        trace_id=None,
+                        guardrails=[],
+                    )
+                finally:
+                    active_count -= 1
+
+        # max_size=6 -> budget allows 2 thread locks + 2 farmer locks + 2 query connections.
+        async with database_resources(postgres_schema_url, min_size=2, max_size=6) as (pool, _store, _cp):
+            budget = PoolLockBudget(pool)
+            assert budget.max_thread_locks == 2
+            thread_lock = PostgresThreadLock(pool, lock_budget=budget)
+            auth_store = PostgresAuthStore(pool, cipher)
+            await auth_store.setup()
+            sess = await auth_store.create_session(user_id=farmer_id, max_age_seconds=3600)
+
+            app = _build_app(
+                auth_enabled=True,
+                chat_service=_BarrierChatService(),
+                auth_store=auth_store,
+                thread_lock=thread_lock,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://localhost:8000",
+                cookies={"agrivibe_session": sess.raw_token},
+            ) as client:
+                r1, r2 = await asyncio.gather(
+                    client.post("/chat", json={"message": "T1", "thread_id": thread_1}),
+                    client.post("/chat", json={"message": "T2", "thread_id": thread_2}),
+                )
+                assert r1.status_code == 200
+                assert r2.status_code == 200
+
+        assert both_running.is_set()
+        assert max_active == 2
 
     asyncio.run(run())
