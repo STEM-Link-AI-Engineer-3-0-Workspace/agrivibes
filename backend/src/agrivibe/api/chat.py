@@ -7,7 +7,7 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from psycopg_pool import PoolTimeout
 
-from agrivibe.auth.store import AuthStoreError, PostgresAuthStore
+from agrivibe.auth.store import AuthStoreError, PostgresAuthStore, ThreadDeletingError
 from agrivibe.config import Settings
 from agrivibe.dependencies import (
     get_auth_store,
@@ -153,6 +153,11 @@ async def chat(
 
         try:
             owns_thread = await auth_store.claim_or_verify_thread(thread_id=effective_thread_id, user_id=user_id)
+        except ThreadDeletingError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This conversation is being deleted and cannot accept new messages.",
+            ) from None
         except AuthStoreError:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

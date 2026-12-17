@@ -91,6 +91,7 @@ _SETUP_STATEMENTS: tuple[str, ...] = (
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
         last_message_at TIMESTAMPTZ NULL,
+        deleting_at TIMESTAMPTZ NULL,
         CONSTRAINT chat_threads_thread_id_nonempty CHECK (length(trim(thread_id)) > 0),
         CONSTRAINT chat_threads_owner_nonempty CHECK (length(trim(owner_user_id)) > 0),
         CONSTRAINT chat_threads_turn_count_nonneg CHECK (turn_count >= 0)
@@ -113,12 +114,21 @@ _SETUP_STATEMENTS: tuple[str, ...] = (
         ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ NULL
     """,
     """
+    ALTER TABLE chat_threads
+        ADD COLUMN IF NOT EXISTS deleting_at TIMESTAMPTZ NULL
+    """,
+    """
     CREATE INDEX IF NOT EXISTS chat_threads_owner_user_id_idx
         ON chat_threads (owner_user_id)
     """,
     """
     CREATE INDEX IF NOT EXISTS chat_threads_owner_updated_idx
         ON chat_threads (owner_user_id, updated_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS chat_threads_deleting_at_idx
+        ON chat_threads (deleting_at)
+        WHERE deleting_at IS NOT NULL
     """,
 )
 
@@ -207,7 +217,7 @@ _CLAIM_OR_VERIFY_THREAD_SQL = """
     VALUES (%s, %s)
     ON CONFLICT (thread_id) DO UPDATE
         SET owner_user_id = chat_threads.owner_user_id
-    RETURNING owner_user_id
+    RETURNING owner_user_id, deleting_at
 """
 
 DEFAULT_THREAD_TITLE = "New conversation"
@@ -219,6 +229,7 @@ _LIST_THREADS_SQL = """
     SELECT thread_id, owner_user_id, title, turn_count, created_at, updated_at, last_message_at
     FROM chat_threads
     WHERE owner_user_id = %s
+      AND deleting_at IS NULL
     ORDER BY updated_at DESC, created_at DESC, thread_id ASC
     LIMIT %s
 """
@@ -228,6 +239,7 @@ _GET_THREAD_SQL = """
     FROM chat_threads
     WHERE thread_id = %s
       AND owner_user_id = %s
+      AND deleting_at IS NULL
 """
 
 _UPDATE_THREAD_TITLE_SQL = """
@@ -236,6 +248,7 @@ _UPDATE_THREAD_TITLE_SQL = """
         updated_at = CURRENT_TIMESTAMP
     WHERE thread_id = %s
       AND owner_user_id = %s
+      AND deleting_at IS NULL
     RETURNING thread_id, owner_user_id, title, turn_count, created_at, updated_at, last_message_at
 """
 
@@ -250,6 +263,7 @@ _RECORD_THREAD_TURN_INCREMENT_SQL = """
         updated_at = CURRENT_TIMESTAMP
     WHERE thread_id = %s
       AND owner_user_id = %s
+      AND deleting_at IS NULL
     RETURNING thread_id, owner_user_id, title, turn_count, created_at, updated_at, last_message_at
 """
 
@@ -264,13 +278,42 @@ _RECORD_THREAD_TURN_EXPLICIT_SQL = """
         updated_at = CURRENT_TIMESTAMP
     WHERE thread_id = %s
       AND owner_user_id = %s
+      AND deleting_at IS NULL
     RETURNING thread_id, owner_user_id, title, turn_count, created_at, updated_at, last_message_at
+"""
+
+_MARK_THREAD_DELETING_SQL = """
+    UPDATE chat_threads
+    SET deleting_at = COALESCE(deleting_at, CURRENT_TIMESTAMP),
+        updated_at = CURRENT_TIMESTAMP
+    WHERE thread_id = %s
+      AND owner_user_id = %s
+    RETURNING thread_id
+"""
+
+_LIST_ABANDONED_DELETING_THREADS_SQL = """
+    SELECT thread_id, owner_user_id, deleting_at
+    FROM chat_threads
+    WHERE deleting_at IS NOT NULL
+      AND deleting_at <= CURRENT_TIMESTAMP - make_interval(secs => %s)
+    ORDER BY deleting_at ASC, thread_id ASC
+    LIMIT %s
+"""
+
+_REVALIDATE_DELETING_THREAD_SQL = """
+    SELECT 1 AS valid
+    FROM chat_threads
+    WHERE thread_id = %s
+      AND owner_user_id = %s
+      AND deleting_at IS NOT NULL
+      AND deleting_at <= CURRENT_TIMESTAMP - make_interval(secs => %s)
 """
 
 _DELETE_THREAD_SQL = """
     DELETE FROM chat_threads
     WHERE thread_id = %s
       AND owner_user_id = %s
+      AND deleting_at IS NOT NULL
     RETURNING thread_id
 """
 
@@ -289,6 +332,10 @@ def derive_thread_title(message: str | None, *, max_length: int = MAX_THREAD_TIT
 
 class AuthStoreError(Exception):
     """Sanitized persistence error for authentication transactions and sessions."""
+
+
+class ThreadDeletingError(AuthStoreError):
+    """Raised when a chat operation targets a conversation thread marked for deletion."""
 
 
 @dataclass(frozen=True)
@@ -355,6 +402,15 @@ class ChatThreadRecord:
     created_at: datetime
     updated_at: datetime
     last_message_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class DeletingThreadCandidate:
+    """Tombstoned thread candidate eligible for background deletion reconciliation."""
+
+    thread_id: str
+    owner_user_id: str
+    deleting_at: datetime
 
 
 def _row_to_thread_record(row: dict[str, Any]) -> ChatThreadRecord:
@@ -687,7 +743,13 @@ class PostgresAuthStore:
         if not row:
             raise AuthStoreError("Failed to verify conversation thread ownership.")
 
-        return row["owner_user_id"] == validated_user
+        if row["owner_user_id"] != validated_user:
+            return False
+
+        if row.get("deleting_at") is not None:
+            raise ThreadDeletingError("Conversation thread is being deleted.")
+
+        return True
 
     async def list_threads(
         self,
@@ -802,8 +864,80 @@ class PostgresAuthStore:
 
         return _row_to_thread_record(row) if row is not None else None
 
+    async def mark_thread_deleting(self, *, thread_id: str, user_id: str) -> bool:
+        """Atomically mark an owned thread as deleting, preserving any existing `deleting_at` timestamp.
+
+        Returns True if the thread exists and is owned by `user_id` (including retry on an
+        already-tombstoned thread), or False if nonexistent or owned by another farmer.
+        """
+        validated_thread = _require_non_empty_str(thread_id, "thread_id")
+        validated_user = _validate_user_id(user_id)
+
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with self._pool.connection(timeout=self._timeout) as conn:
+                    cur = await conn.execute(_MARK_THREAD_DELETING_SQL, (validated_thread, validated_user))
+                    row = await cur.fetchone()
+        except (psycopg.Error, PoolTimeout, TimeoutError):
+            raise AuthStoreError("Failed to mark conversation thread for deletion.") from None
+
+        return row is not None
+
+    async def list_abandoned_deleting_threads(
+        self,
+        *,
+        min_age_seconds: int = 60,
+        limit: int = DEFAULT_LIST_THREADS_LIMIT,
+    ) -> list[DeletingThreadCandidate]:
+        """List tombstoned threads older than `min_age_seconds` for background reconciliation."""
+        min_age = _require_non_negative_seconds(min_age_seconds, "min_age_seconds")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_LIST_THREADS_LIMIT):
+            raise ValueError(f"limit must be an integer between 1 and {MAX_LIST_THREADS_LIMIT}.")
+
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with self._pool.connection(timeout=self._timeout) as conn:
+                    cur = await conn.execute(_LIST_ABANDONED_DELETING_THREADS_SQL, (min_age, limit))
+                    rows = await cur.fetchall()
+        except (psycopg.Error, PoolTimeout, TimeoutError):
+            raise AuthStoreError("Failed to list abandoned deleting conversation threads.") from None
+
+        return [
+            DeletingThreadCandidate(
+                thread_id=row["thread_id"],
+                owner_user_id=row["owner_user_id"],
+                deleting_at=row["deleting_at"],
+            )
+            for row in rows
+        ]
+
+    async def revalidate_deleting_thread(
+        self,
+        *,
+        thread_id: str,
+        user_id: str,
+        min_age_seconds: int,
+    ) -> bool:
+        """Revalidate after acquiring `thread_lock` that a candidate is still tombstoned, owned, and aged."""
+        validated_thread = _require_non_empty_str(thread_id, "thread_id")
+        validated_user = _validate_user_id(user_id)
+        min_age = _require_non_negative_seconds(min_age_seconds, "min_age_seconds")
+
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with self._pool.connection(timeout=self._timeout) as conn:
+                    cur = await conn.execute(
+                        _REVALIDATE_DELETING_THREAD_SQL,
+                        (validated_thread, validated_user, min_age),
+                    )
+                    row = await cur.fetchone()
+        except (psycopg.Error, PoolTimeout, TimeoutError):
+            raise AuthStoreError("Failed to revalidate deleting conversation thread.") from None
+
+        return row is not None
+
     async def delete_thread(self, *, thread_id: str, user_id: str) -> bool:
-        """Delete a conversation thread metadata row if owned by `user_id`."""
+        """Delete a tombstoned conversation thread metadata row if owned by `user_id`."""
         validated_thread = _require_non_empty_str(thread_id, "thread_id")
         validated_user = _validate_user_id(user_id)
 

@@ -464,10 +464,28 @@ def test_postgres_thread_repository_crud_ordering_ownership_and_memory_preservat
             )
             assert await auth_store.delete_thread(thread_id="t-a1", user_id="farmer-bob") is False
 
-            # Owner deletes t-a1 metadata + checkpoints; farmer memory remains intact.
+            # Owner must tombstone the thread before metadata deletion.
+            assert await auth_store.delete_thread(
+                thread_id="t-a1",
+                user_id="farmer-alice",
+            ) is False
+
+            assert await auth_store.mark_thread_deleting(
+                thread_id="t-a1",
+                user_id="farmer-alice",
+            ) is True
+
+            # Delete checkpoints and metadata; farmer memory remains intact.
             await checkpointer.adelete_thread("t-a1")
-            assert await auth_store.delete_thread(thread_id="t-a1", user_id="farmer-alice") is True
-            assert await auth_store.delete_thread(thread_id="t-a1", user_id="farmer-alice") is False
+            assert await auth_store.delete_thread(
+                thread_id="t-a1",
+                user_id="farmer-alice",
+            ) is True
+
+            assert await auth_store.delete_thread(
+                thread_id="t-a1",
+                user_id="farmer-alice",
+            ) is False
             assert [t.thread_id for t in await auth_store.list_threads(user_id="farmer-alice")] == ["t-a2"]
 
             alice_memory = await store.aget(("farmers", "farmer-alice"), "farm")

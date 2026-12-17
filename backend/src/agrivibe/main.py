@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg_pool import PoolTimeout
 
-from agrivibe.api import ask, auth, chat, feedback, knowledge, memory
+from agrivibe.api import ask, auth, chat, feedback, knowledge, memory, threads
 from agrivibe.auth.cognito import DEFAULT_COGNITO_TIMEOUT_SECONDS, CognitoJWKSClient
 from agrivibe.auth.crypto import AuthSecretCipher
 from agrivibe.auth.store import AuthStoreError, PostgresAuthStore
@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 AUTH_CONSUMED_TRANSACTION_RETENTION_SECONDS = 3600
 AUTH_REVOKED_SESSION_RETENTION_SECONDS = 86400
+AUTH_DELETING_THREAD_GRACE_SECONDS = 60
+AUTH_DELETING_THREAD_BATCH_SIZE = 50
 
 _OAUTH_CALLBACK_QUERY_RE = re.compile(r"(/auth/callback/?)\?[^\s]*")
 
@@ -78,14 +80,79 @@ def install_oauth_callback_log_filter(target_logger: logging.Logger | None = Non
 install_oauth_callback_log_filter()
 
 
+async def reconcile_abandoned_deleting_threads(
+    auth_store: PostgresAuthStore,
+    *,
+    checkpointer: object | None,
+    thread_lock: object | None,
+    min_age_seconds: int = AUTH_DELETING_THREAD_GRACE_SECONDS,
+    limit: int = AUTH_DELETING_THREAD_BATCH_SIZE,
+) -> int:
+    """Finish deletion of abandoned tombstoned threads with mandatory post-lock revalidation.
+
+    Never holds a DB connection while waiting for a thread lock, skips busy/locked threads,
+    and revalidates after acquiring the lock that the row still exists, matches the original
+    owner, remains tombstoned, and still satisfies `min_age_seconds`.
+    """
+    candidates = await auth_store.list_abandoned_deleting_threads(
+        min_age_seconds=min_age_seconds,
+        limit=limit,
+    )
+    reconciled = 0
+    for candidate in candidates:
+        async with AsyncExitStack() as stack:
+            if thread_lock is not None:
+                try:
+                    await stack.enter_async_context(thread_lock.acquire(candidate.thread_id))  # type: ignore[attr-defined]
+                except TimeoutError:
+                    continue
+                except (psycopg.Error, PoolTimeout) as error:
+                    logger.warning(
+                        "Skipping abandoned thread reconciliation due to lock error (%s).",
+                        type(error).__name__,
+                    )
+                    continue
+
+            try:
+                still_valid = await auth_store.revalidate_deleting_thread(
+                    thread_id=candidate.thread_id,
+                    user_id=candidate.owner_user_id,
+                    min_age_seconds=min_age_seconds,
+                )
+                if not still_valid:
+                    continue
+
+                if checkpointer is not None:
+                    await checkpointer.adelete_thread(candidate.thread_id)  # type: ignore[attr-defined]
+
+                deleted = await auth_store.delete_thread(
+                    thread_id=candidate.thread_id,
+                    user_id=candidate.owner_user_id,
+                )
+                if deleted:
+                    reconciled += 1
+            except Exception as error:
+                logger.warning(
+                    "Abandoned thread reconciliation failed (%s); tombstone preserved for retry.",
+                    type(error).__name__,
+                )
+                continue
+
+    return reconciled
+
+
 async def _run_auth_cleanup_loop(
     auth_store: PostgresAuthStore,
     *,
     interval_seconds: float,
     consumed_transaction_retention_seconds: int = AUTH_CONSUMED_TRANSACTION_RETENTION_SECONDS,
     revoked_session_retention_seconds: int = AUTH_REVOKED_SESSION_RETENTION_SECONDS,
+    checkpointer: object | None = None,
+    thread_lock: object | None = None,
+    deleting_thread_grace_seconds: int = AUTH_DELETING_THREAD_GRACE_SECONDS,
+    deleting_thread_batch_size: int = AUTH_DELETING_THREAD_BATCH_SIZE,
 ) -> None:
-    """Sequentially clean up expired auth transactions and sessions on a fixed interval."""
+    """Sequentially clean up expired auth records and reconcile abandoned deleting threads."""
     while True:
         await asyncio.sleep(interval_seconds)
         try:
@@ -106,6 +173,28 @@ async def _run_auth_cleanup_loop(
                 "Periodic authentication cleanup encountered unexpected %s; will retry on next interval.",
                 type(error).__name__,
             )
+
+        if checkpointer is not None or thread_lock is not None:
+            try:
+                reconciled = await reconcile_abandoned_deleting_threads(
+                    auth_store,
+                    checkpointer=checkpointer,
+                    thread_lock=thread_lock,
+                    min_age_seconds=deleting_thread_grace_seconds,
+                    limit=deleting_thread_batch_size,
+                )
+                if reconciled:
+                    logger.info(
+                        "Periodic reconciliation finalized %d abandoned deleting conversation threads.",
+                        reconciled,
+                    )
+            except AuthStoreError:
+                logger.warning("Periodic abandoned-thread reconciliation failed; will retry on next interval.")
+            except Exception as error:
+                logger.warning(
+                    "Periodic abandoned-thread reconciliation encountered unexpected %s; will retry on next interval.",
+                    type(error).__name__,
+                )
 
 
 async def _stop_background_task(task: asyncio.Task[None], state: object, attr_name: str) -> None:
@@ -217,6 +306,8 @@ async def lifespan(app: FastAPI):
                     interval_seconds=settings.auth_cleanup_interval_seconds,
                     consumed_transaction_retention_seconds=AUTH_CONSUMED_TRANSACTION_RETENTION_SECONDS,
                     revoked_session_retention_seconds=AUTH_REVOKED_SESSION_RETENTION_SECONDS,
+                    checkpointer=checkpointer,
+                    thread_lock=thread_lock,
                 ),
                 name="auth-cleanup",
             )
@@ -257,6 +348,7 @@ app.include_router(chat.router)
 app.include_router(feedback.router)
 app.include_router(auth.router)
 app.include_router(memory.router)
+app.include_router(threads.router)
 
 
 @app.get("/health", tags=["system"])
