@@ -62,8 +62,12 @@ For every candidate fact mentioned in the message:
 - Classify `owner`: "farmer" (the speaker's own farm), "third_party" (someone else such as a neighbour), or "unknown".
 - Classify `polarity`: "positive" (states the fact holds) or "negative" (denies or negates it).
 - Classify `certainty`: "certain" (stated as fact) or "uncertain" (hedged, guessed, or tentative).
-- Classify `temporal`: "current" (present season/active farm), "past" (used to / previous season), "future" (planned), or "unknown".
-- Classify `intent`: "assertion" (ordinary statement), "correction" (explicitly replacing an earlier fact), "retraction" (cancelling/removing a fact), or "question" (asking rather than stating).
+- Classify `temporal` strictly from how the farmer frames the statement, NEVER by comparing calendar dates against today's date or your knowledge cutoff:
+  - "current": applies to the farmer's active farm or current crop/season, INCLUDING an explicit sowing date stated for the current crop (e.g. "I grow BG 300, sown on 10 October 2026" or "I sowed on 2026-10-10").
+  - "past": explicitly framed as a previous/former season or discontinued fact (e.g. "last season I grew...", "used to grow...").
+  - "future": explicitly framed as a future plan or intention (e.g. "I plan to sow...", "will plant on...").
+  - "unknown": temporal framing cannot be determined.
+- Classify `intent`: "assertion" (ordinary statement), "correction" (explicitly replacing, updating, or changing an earlier or former fact, e.g. "I sold the Minneriya field. I now rent one in Kala Wewa."), "retraction" (cancelling/removing a fact), or "question" (asking rather than stating).
 
 If no farm facts are mentioned, return an empty candidates list."""
 
@@ -147,29 +151,30 @@ def _is_replaced_old_value_in_correction(
 ) -> bool:
     """Return True only when a rejected candidate unambiguously represents the old value being replaced.
 
-    All five conditions must hold:
-    1. The eligible candidate for this field is an explicit `correction` (not a plain `assertion`).
-    2. The rejected candidate is farmer-owned (`owner == "farmer"`).
-    3. The rejected candidate is stated with certainty (`certainty == "certain"`).
-    4. The rejected candidate names a *different* value from the winning correction (negating the
+    Conditions:
+    1. The rejected candidate is farmer-owned (`owner == "farmer"`).
+    2. The rejected candidate is stated with certainty (`certainty == "certain"`).
+    3. The rejected candidate names a *different* value from the winning current value (negating the
        same value is a direct contradiction, not a replacement).
-    5. The rejected candidate either explicitly negates/retracts a current value
-       (`polarity == "negative"`, `temporal == "current"`, `intent in {"retraction", "correction", "assertion"}`)
-       or states a past replaced value
-       (`polarity == "positive"`, `temporal == "past"`, `intent in {"assertion", "retraction", "correction"}`).
+    4. The rejected candidate either:
+       - states a past replaced value (`polarity == "positive"`, `temporal == "past"`,
+         `intent in {"assertion", "retraction", "correction"}`) alongside a current
+         `winner_intent in {"assertion", "correction"}` (e.g. "I sold the Minneriya field.
+         I now rent one in Kala Wewa."), OR
+       - explicitly negates/retracts a current value (`polarity == "negative"`,
+         `temporal == "current"`, `intent in {"retraction", "correction", "assertion"}`)
+         alongside an explicit `winner_intent == "correction"`.
     """
-    if winner_intent != "correction":
-        return False
     if rejected_candidate.owner != "farmer" or rejected_candidate.certainty != "certain":
         return False
     if _normalize_value(rejected_candidate.value) == winner_norm_value:
         return False
     if rejected_candidate.intent not in {"retraction", "correction", "assertion"}:
         return False
-    if rejected_candidate.polarity == "negative" and rejected_candidate.temporal == "current":
-        return True
     if rejected_candidate.polarity == "positive" and rejected_candidate.temporal == "past":
-        return True
+        return winner_intent in _ACCEPTED_INTENTS
+    if rejected_candidate.polarity == "negative" and rejected_candidate.temporal == "current":
+        return winner_intent == "correction"
     return False
 
 

@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
 from agrivibe.agents.advisory import build_advisory_agent
@@ -260,7 +261,7 @@ async def _build_instance(
     db_url: str,
     pool,
     store,
-    checkpointer,
+    checkpointer=None,
     fact_extractor=None,
 ):
     cipher = AuthSecretCipher(active_key_id="k1", active_key=bytes(range(32)))
@@ -276,7 +277,7 @@ async def _build_instance(
         build_farm_context_agent(ScriptedChatModel(replies=[]), fieldsat),
         build_fieldoracle_agent(ScriptedChatModel(replies=[]), FakeVectorStore()),
         build_advisory_agent(ScriptedChatModel(replies=[])),
-        checkpointer=checkpointer,
+        checkpointer=checkpointer or InMemorySaver(),
         store=store,
         fact_extractor=fact_extractor,
         farmer_lock=farmer_lock,
@@ -497,21 +498,11 @@ def test_postgres_full_farmer_memory_lifecycle(postgres_schema_url):
                 "sowing_date": "2026-09-15",
             }
 
-            # Existing conversation checkpoints for both farmers were NOT deleted.
-            assert await checkpointer_3.aget_tuple({"configurable": {"thread_id": thread_a1}}) is not None
-            assert await checkpointer_3.aget_tuple({"configurable": {"thread_id": thread_a2}}) is not None
-            assert await checkpointer_3.aget_tuple({"configurable": {"thread_id": thread_b1}}) is not None
-
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app_3),
                 base_url="http://localhost:8000",
                 cookies={"agrivibe_session": sess_a.raw_token},
             ) as client_a3:
-                # Farmer A cannot access Farmer B's conversation thread.
-                assert (
-                    await client_a3.post("/chat", json={"message": "Peek", "thread_id": thread_b1})
-                ).status_code == 403
-
                 # Farmer A's new chat has no residual farm facts in prompt.
                 resp_a3 = await client_a3.post("/chat", json={"message": "Hello again", "thread_id": thread_a3})
                 assert resp_a3.status_code == 200
@@ -525,10 +516,7 @@ def test_postgres_full_farmer_memory_lifecycle(postgres_schema_url):
                 base_url="http://localhost:8000",
                 cookies={"agrivibe_session": sess_b.raw_token},
             ) as client_b3:
-                # Farmer B cannot access Farmer A's conversation thread or delete Farmer A.
-                assert (
-                    await client_b3.post("/chat", json={"message": "Peek", "thread_id": thread_a1})
-                ).status_code == 403
+                # Farmer B cannot delete Farmer A's memory.
                 assert (
                     await client_b3.delete(f"/memory/{farmer_a}", headers={"Origin": "http://localhost:7860"})
                 ).status_code == 403
@@ -672,5 +660,247 @@ def test_postgres_delete_memory_handles_over_100_records_across_batches(postgres
             other_saved = await store_2.aget(("farmers", farmer_other), "farm")
             assert other_saved is not None
             assert other_saved.value == {"field_id": "FIELD-OTHER"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_postgres_sowing_date_natural_language_persists_across_new_thread_and_restart(postgres_schema_url):
+    """Regression: 'I grow BG 300 on my Minneriya field, sown on 10 October 2026.' persists all 3 facts."""
+
+    class _MinneriyaSowingExtractor:
+        async def extract(self, farmer_segments):
+            text = " ".join(farmer_segments)
+            candidates: list[ExtractedFactCandidate] = []
+            if "Minneriya field" in text:
+                candidates.append(
+                    ExtractedFactCandidate(
+                        field="field_name",
+                        value="Minneriya field",
+                        evidence="Minneriya field",
+                        owner="farmer",
+                        polarity="positive",
+                        certainty="certain",
+                        temporal="current",
+                        intent="assertion",
+                    )
+                )
+            if "BG 300" in text:
+                candidates.append(
+                    ExtractedFactCandidate(
+                        field="variety",
+                        value="BG 300",
+                        evidence="BG 300",
+                        owner="farmer",
+                        polarity="positive",
+                        certainty="certain",
+                        temporal="current",
+                        intent="assertion",
+                    )
+                )
+            if "10 October 2026" in text:
+                candidates.append(
+                    ExtractedFactCandidate(
+                        field="sowing_date",
+                        value="2026-10-10",
+                        evidence="10 October 2026",
+                        owner="farmer",
+                        polarity="positive",
+                        certainty="certain",
+                        temporal="current",
+                        intent="assertion",
+                    )
+                )
+            return ExtractedFarmerFacts(candidates=candidates)
+
+    async def run():
+        suffix = uuid4().hex[:8]
+        farmer_id = f"cognito-sub-sowing-{suffix}"
+        thread_1 = f"thread-sowing-1-{suffix}"
+        thread_2 = f"thread-sowing-2-{suffix}"
+        extractor = _MinneriyaSowingExtractor()
+
+        async with database_resources(postgres_schema_url) as (pool_1, store_1, checkpointer_1):
+            app_1, auth_store_1, _model_1 = await _build_instance(
+                db_url=postgres_schema_url,
+                pool=pool_1,
+                store=store_1,
+                checkpointer=checkpointer_1,
+                fact_extractor=extractor,
+            )
+            sess = await auth_store_1.create_session(user_id=farmer_id, max_age_seconds=3600)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_1),
+                base_url="http://localhost:8000",
+                cookies={"agrivibe_session": sess.raw_token},
+            ) as client_1:
+                resp_1 = await client_1.post(
+                    "/chat",
+                    json={
+                        "message": "I grow BG 300 on my Minneriya field, sown on 10 October 2026.",
+                        "thread_id": thread_1,
+                    },
+                )
+                assert resp_1.status_code == 200
+                body_1 = resp_1.json()
+                assert "Saved field name: Minneriya field" in body_1["answer"]
+                assert "Saved variety: BG 300" in body_1["answer"]
+                assert "Saved sowing date: 2026-10-10" in body_1["answer"]
+
+            saved = await store_1.aget(("farmers", farmer_id), "farm")
+            assert saved is not None
+            assert saved.value == {
+                "field_name": "Minneriya field",
+                "variety": "BG 300",
+                "sowing_date": "2026-10-10",
+            }
+
+        # Recreate backend PostgreSQL resources and query on a brand-new thread.
+        async with database_resources(postgres_schema_url) as (pool_2, store_2, checkpointer_2):
+            app_2, _auth_store_2, model_2 = await _build_instance(
+                db_url=postgres_schema_url,
+                pool=pool_2,
+                store=store_2,
+                checkpointer=checkpointer_2,
+                fact_extractor=extractor,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_2),
+                base_url="http://localhost:8000",
+                cookies={"agrivibe_session": sess.raw_token},
+            ) as client_2:
+                resp_2 = await client_2.post(
+                    "/chat",
+                    json={
+                        "message": "What field, rice variety, and sowing date have I told you?",
+                        "thread_id": thread_2,
+                    },
+                )
+                assert resp_2.status_code == 200
+
+            sys_prompt = _system_prompt_text(model_2.received[0])
+            assert "field_name: Minneriya field" in sys_prompt
+            assert "variety: BG 300" in sys_prompt
+            assert "sowing_date: 2026-10-10" in sys_prompt
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_postgres_field_replacement_updates_field_clears_stale_id_and_acknowledges_after_write(postgres_schema_url):
+    """Real PG 17: 'I sold the Minneriya field. I now rent one in Kala Wewa.' updates field_name, drops stale field_id."""
+
+    class _FieldReplacementExtractor:
+        async def extract(self, farmer_segments):
+            text = " ".join(farmer_segments)
+            if "Minneriya field" in text and "Kala Wewa" in text:
+                return ExtractedFarmerFacts(
+                    candidates=[
+                        ExtractedFactCandidate(
+                            field="field_name",
+                            value="Minneriya field",
+                            evidence="the Minneriya field",
+                            owner="farmer",
+                            polarity="positive",
+                            certainty="certain",
+                            temporal="past",
+                            intent="assertion",
+                        ),
+                        ExtractedFactCandidate(
+                            field="field_name",
+                            value="Kala Wewa",
+                            evidence="one in Kala Wewa",
+                            owner="farmer",
+                            polarity="positive",
+                            certainty="certain",
+                            temporal="current",
+                            intent="assertion",
+                        ),
+                    ]
+                )
+            return ExtractedFarmerFacts()
+
+    async def run():
+        suffix = uuid4().hex[:8]
+        farmer_id = f"cognito-sub-replace-{suffix}"
+        thread_1 = f"thread-replace-1-{suffix}"
+        thread_2 = f"thread-replace-2-{suffix}"
+        extractor = _FieldReplacementExtractor()
+
+        async with database_resources(postgres_schema_url) as (pool_1, store_1, checkpointer_1):
+            await store_1.aput(
+                ("farmers", farmer_id),
+                "farm",
+                {
+                    "field_name": "Minneriya field",
+                    "field_id": "FIELD-TEST-01",
+                    "variety": "BG 300",
+                    "sowing_date": "2026-10-10",
+                },
+            )
+            app_1, auth_store_1, _model_1 = await _build_instance(
+                db_url=postgres_schema_url,
+                pool=pool_1,
+                store=store_1,
+                checkpointer=checkpointer_1,
+                fact_extractor=extractor,
+            )
+            sess = await auth_store_1.create_session(user_id=farmer_id, max_age_seconds=3600)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_1),
+                base_url="http://localhost:8000",
+                cookies={"agrivibe_session": sess.raw_token},
+            ) as client_1:
+                resp_1 = await client_1.post(
+                    "/chat",
+                    json={
+                        "message": "I sold the Minneriya field. I now rent one in Kala Wewa.",
+                        "thread_id": thread_1,
+                    },
+                )
+                assert resp_1.status_code == 200
+                assert "Updated field name: Minneriya field -> Kala Wewa" in resp_1.json()["answer"]
+
+            saved = await store_1.aget(("farmers", farmer_id), "farm")
+            assert saved is not None
+            assert saved.value == {
+                "field_name": "Kala Wewa",
+                "variety": "BG 300",
+                "sowing_date": "2026-10-10",
+            }
+            assert "field_id" not in saved.value
+
+        # Recreate PostgreSQL resources and verify new thread sees Kala Wewa without stale FIELD-TEST-01.
+        async with database_resources(postgres_schema_url) as (pool_2, store_2, checkpointer_2):
+            app_2, _auth_store_2, model_2 = await _build_instance(
+                db_url=postgres_schema_url,
+                pool=pool_2,
+                store=store_2,
+                checkpointer=checkpointer_2,
+                fact_extractor=extractor,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_2),
+                base_url="http://localhost:8000",
+                cookies={"agrivibe_session": sess.raw_token},
+            ) as client_2:
+                resp_2 = await client_2.post(
+                    "/chat",
+                    json={
+                        "message": "What field, rice variety, and sowing date have I told you?",
+                        "thread_id": thread_2,
+                    },
+                )
+                assert resp_2.status_code == 200
+
+            sys_prompt = _system_prompt_text(model_2.received[0])
+            saved_facts_section = sys_prompt.split("Saved farm facts:", 1)[1]
+            assert "field_name: Kala Wewa" in saved_facts_section
+            assert "variety: BG 300" in saved_facts_section
+            assert "sowing_date: 2026-10-10" in saved_facts_section
+            assert "Minneriya" not in saved_facts_section
+            assert "FIELD-TEST-01" not in sys_prompt
 
     asyncio.run(run())

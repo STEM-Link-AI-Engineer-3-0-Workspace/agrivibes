@@ -511,3 +511,136 @@ def test_llm_extractor_accepts_dict_and_rejects_unexpected_type():
 def test_noop_extractor_returns_empty_candidates():
     extractor = NoopFarmerFactExtractor()
     assert asyncio.run(extractor.extract(["I grow BG 300"])) == ExtractedFarmerFacts()
+
+
+def test_extraction_prompt_classifies_current_sowing_date_by_framing_not_calendar_cutoff():
+    assert "NEVER by comparing calendar dates against today's date or your knowledge cutoff" in EXTRACTION_SYSTEM_PROMPT
+    assert "INCLUDING an explicit sowing date stated for the current crop" in EXTRACTION_SYSTEM_PROMPT
+
+
+def test_explicit_minneriya_bg300_sowing_date_accepted_and_future_plan_rejected():
+    msg = "I grow BG 300 on my Minneriya field, sown on 10 October 2026."
+    extracted = ExtractedFarmerFacts(
+        candidates=[
+            _candidate(field="field_name", value="Minneriya field", evidence="Minneriya field"),
+            _candidate(field="variety", value="BG 300", evidence="BG 300"),
+            _candidate(field="sowing_date", value="2026-10-10", evidence="10 October 2026"),
+        ]
+    )
+    result = evaluate_extracted_facts(extracted, [msg])
+    assert result.accepted == {
+        "field_name": "Minneriya field",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+    assert result.rejected == {}
+
+    future_msg = "I plan to sow BG 300 on 10 October 2026."
+    future_extracted = ExtractedFarmerFacts(
+        candidates=[
+            _candidate(field="variety", value="BG 300", evidence="BG 300", temporal="future"),
+            _candidate(field="sowing_date", value="2026-10-10", evidence="10 October 2026", temporal="future"),
+        ]
+    )
+    future_result = evaluate_extracted_facts(future_extracted, [future_msg])
+    assert future_result.accepted == {}
+    assert "sowing_date" in future_result.rejected
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_field_replacement_with_assertion_intent_updates_field_and_clears_stale_field_id(reverse_order):
+    from agrivibe.agents.orchestrator.memory import merge_farmer_facts
+
+    msg = "I sold the Minneriya field. I now rent one in Kala Wewa."
+    candidates = [
+        _candidate(
+            field="field_name",
+            value="Minneriya field",
+            evidence="the Minneriya field",
+            polarity="positive",
+            temporal="past",
+            intent="assertion",
+        ),
+        _candidate(
+            field="field_name",
+            value="Kala Wewa",
+            evidence="one in Kala Wewa",
+            polarity="positive",
+            temporal="current",
+            intent="assertion",
+        ),
+    ]
+    if reverse_order:
+        candidates.reverse()
+
+    evaluation = evaluate_extracted_facts(ExtractedFarmerFacts(candidates=candidates), [msg])
+    assert evaluation.accepted == {"field_name": "Kala Wewa"}
+    assert evaluation.rejected == {}
+
+    existing = {
+        "field_name": "Minneriya field",
+        "field_id": "FIELD-TEST-01",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+    merged_result = merge_farmer_facts(existing, evaluation.to_validation_result())
+    assert merged_result.changed is True
+    assert merged_result.updated == {"field_name": ("Minneriya field", "Kala Wewa")}
+    assert merged_result.merged == {
+        "field_name": "Kala Wewa",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+    assert "field_id" not in merged_result.merged
+
+    # When a verified new field_id IS explicitly provided alongside the new field_name, keep the new field_id.
+    msg_with_id = "I sold the Minneriya field. I now rent Kala Wewa (SL-PADDY-KALA-WEWA)."
+    eval_with_id = evaluate_extracted_facts(
+        ExtractedFarmerFacts(
+            candidates=[
+                _candidate(field="field_name", value="Minneriya field", evidence="the Minneriya field", temporal="past"),
+                _candidate(field="field_name", value="Kala Wewa", evidence="Kala Wewa", temporal="current"),
+                _candidate(field="field_id", value="SL-PADDY-KALA-WEWA", evidence="SL-PADDY-KALA-WEWA", temporal="current"),
+            ]
+        ),
+        [msg_with_id],
+    )
+    merged_with_id = merge_farmer_facts(existing, eval_with_id.to_validation_result())
+    assert merged_with_id.merged == {
+        "field_name": "Kala Wewa",
+        "field_id": "SL-PADDY-KALA-WEWA",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"certainty": "uncertain"},
+        {"owner": "third_party"},
+        {"polarity": "negative"},
+        {"temporal": "future"},
+    ],
+)
+def test_non_eligible_field_update_statements_cannot_overwrite_existing_facts(overrides):
+    from agrivibe.agents.orchestrator.memory import merge_farmer_facts
+
+    msg = "I might rent Kala Wewa."
+    extracted = ExtractedFarmerFacts(
+        candidates=[
+            _candidate(field="field_name", value="Kala Wewa", evidence="Kala Wewa", **overrides),
+        ]
+    )
+    evaluation = evaluate_extracted_facts(extracted, [msg])
+    assert evaluation.accepted == {}
+
+    existing = {
+        "field_name": "Minneriya field",
+        "field_id": "FIELD-TEST-01",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+    merged_result = merge_farmer_facts(existing, evaluation.to_validation_result())
+    assert merged_result.changed is False
+    assert merged_result.merged == existing

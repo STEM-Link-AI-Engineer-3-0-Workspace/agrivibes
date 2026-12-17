@@ -296,6 +296,15 @@ def merge_farmer_facts(
         else:
             unchanged.append(key)
 
+    # Changing field_name to a different field invalidates any previous field_id unless
+    # a verified new field_id was explicitly provided in the same update.
+    if (
+        "field_name" in updated
+        and "field_id" not in validation.accepted
+        and _normalize_text(updated["field_name"][0]) != _normalize_text(updated["field_name"][1])
+    ):
+        merged.pop("field_id", None)
+
     return FactUpdateResult(
         merged=merged,
         added=added,
