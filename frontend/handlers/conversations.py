@@ -8,7 +8,7 @@ import gradio as gr
 
 import settings
 from api import client
-from api.client import BackendUnavailable, ConversationNotFound
+from api.client import AuthenticationRequired, BackendUnavailable, ConversationNotFound
 from api.models import Turn
 from contracts import messages, page
 
@@ -27,7 +27,12 @@ def _cookie_for(request: gr.Request | None) -> str | None:
     return extract_session_cookie(request)
 
 
-def thread_list(selected: str | None, request: gr.Request | None = None):
+def thread_list(
+    selected: str | None,
+    request: gr.Request | None = None,
+    *,
+    raise_on_unauthenticated: bool = False,
+):
     """The sidebar's conversations, freshly loaded, with one selected. Unchanged if the backend is down."""
     if settings.BACKEND_MODE == "lesson2":
         return gr.Radio(choices=[], value=None, visible=False)
@@ -36,12 +41,21 @@ def thread_list(selected: str | None, request: gr.Request | None = None):
             threads = client.agrivibe.list_threads(cookie_header=_cookie_for(request))
         else:
             threads = client.agrivibe.list_threads()
-        return gr.Radio(choices=page.thread_choices(threads), value=selected)
+        return gr.Radio(choices=page.thread_choices(threads), value=selected, visible=True)
+    except AuthenticationRequired:
+        if raise_on_unauthenticated:
+            raise
+        return gr.skip()
     except BackendUnavailable:
         return gr.skip()
 
 
-def opened(thread_id: str, request: gr.Request | None = None):
+def opened(
+    thread_id: str,
+    request: gr.Request | None = None,
+    *,
+    raise_on_unauthenticated: bool = False,
+):
     """One saved conversation, loaded from the backend."""
     if settings.AUTH_ENABLED:
         thread = client.agrivibe.get_thread(thread_id, cookie_header=_cookie_for(request))
@@ -52,16 +66,26 @@ def opened(thread_id: str, request: gr.Request | None = None):
         thread_id,
         thread.history,
         header_for(thread.history),
-        thread_list(thread_id, request=request),
+        thread_list(thread_id, request=request, raise_on_unauthenticated=raise_on_unauthenticated),
     )
 
 
-def fresh(request: gr.Request | None = None):
+def fresh(
+    request: gr.Request | None = None,
+    *,
+    raise_on_unauthenticated: bool = False,
+):
     """A new, empty conversation. The backend still remembers the farmer's field from earlier ones."""
-    return [], None, [], header_for([]), thread_list(None, request=request)
+    return (
+        [],
+        None,
+        [],
+        header_for([]),
+        thread_list(None, request=request, raise_on_unauthenticated=raise_on_unauthenticated),
+    )
 
 
-def on_load(request: gr.Request):
+def on_load(request: gr.Request, *, raise_on_unauthenticated: bool = False):
     """Fills the page when it opens, with the conversation the URL names (`?thread=<id>`).
 
     The URL is the only place the open conversation is kept, so a refresh, a bookmark or a shared
@@ -74,36 +98,73 @@ def on_load(request: gr.Request):
         return offline, [], url_thread_id, [], header_for([], online=False), gr.skip()
     if url_thread_id:
         try:
-            return gr.Markdown(visible=False), *opened(url_thread_id, request=request)
+            return (
+                gr.Markdown(visible=False),
+                *opened(url_thread_id, request=request, raise_on_unauthenticated=raise_on_unauthenticated),
+            )
+        except AuthenticationRequired:
+            if raise_on_unauthenticated:
+                raise
         except BackendUnavailable:  # deleted, or never existed: start fresh, and the URL drops it
             pass
-    return gr.Markdown(visible=False), *fresh(request=request)
+    return (
+        gr.Markdown(visible=False),
+        *fresh(request=request, raise_on_unauthenticated=raise_on_unauthenticated),
+    )
 
 
-def open_thread(thread_id: str | None, request: gr.Request | None = None):
+def open_thread(
+    thread_id: str | None,
+    request: gr.Request | None = None,
+    *,
+    raise_on_unauthenticated: bool = False,
+):
     """Opens the conversation picked in the sidebar."""
     if not thread_id:
         return (gr.skip(),) * 5
     try:
-        return opened(thread_id, request=request)
+        return opened(thread_id, request=request, raise_on_unauthenticated=raise_on_unauthenticated)
+    except AuthenticationRequired:
+        if raise_on_unauthenticated:
+            raise
+        gr.Warning("Please sign in to continue.")
+        return fresh(request=request)
     except BackendUnavailable as error:
         gr.Warning(str(error))
-        return fresh(request=request)
+        return fresh(request=request, raise_on_unauthenticated=raise_on_unauthenticated)
 
 
-def delete_thread(thread_id: str | None, request: gr.Request | None = None):
+def delete_thread(
+    thread_id: str | None,
+    request: gr.Request | None = None,
+    *,
+    raise_on_unauthenticated: bool = False,
+):
     """Deletes the open conversation, after the browser asked the farmer to confirm."""
     if not thread_id:
         return (gr.skip(),) * 5
     try:
         if settings.AUTH_ENABLED:
-            client.agrivibe.delete_thread(thread_id, cookie_header=_cookie_for(request))
+            from handlers.auth import extract_origin_headers
+
+            origin, referer = extract_origin_headers(request)
+            client.agrivibe.delete_thread(
+                thread_id,
+                cookie_header=_cookie_for(request),
+                origin=origin,
+                referer=referer,
+            )
         else:
             client.agrivibe.delete_thread(thread_id)
+    except AuthenticationRequired:
+        if raise_on_unauthenticated:
+            raise
+        gr.Warning("Please sign in to continue.")
+        return (gr.skip(),) * 5
     except ConversationNotFound:
         pass  # already gone
     except BackendUnavailable as error:
         gr.Warning(str(error))
         return (gr.skip(),) * 5
     gr.Info("Conversation deleted.")
-    return fresh(request=request)
+    return fresh(request=request, raise_on_unauthenticated=raise_on_unauthenticated)

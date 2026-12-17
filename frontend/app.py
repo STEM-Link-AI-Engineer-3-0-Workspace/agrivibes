@@ -124,11 +124,12 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
 
     # What every handler that changes the open conversation returns, in this order.
     conversation = [chat, thread_id, turns, top, threads]
-    auth_controls = [auth_gate, auth_prompt, chat_area, new, sign_out, farmer_badge]
+    auth_controls = [auth_gate, auth_prompt, chat_area, new, delete, sign_out, farmer_badge]
 
     # Gradio's default overlay dims every output with "processing | 0.4s". Opening, starting and
     # deleting a conversation take well under a second, so these events show nothing while they run.
     quiet = {"show_progress": "hidden"}
+    delete_confirm_js = "(id) => (id && confirm('Delete this conversation and its evidence?')) ? id : null"
 
     if settings.AUTH_ENABLED:
         answer_event = {
@@ -148,6 +149,25 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
             js=submit_logout_form(page.logout_url(settings.PUBLIC_API)),
             queue=False,
         )
+        new.click(
+            auth_handlers.fresh_authenticated,
+            outputs=[*auth_controls, *conversation],
+            queue=False,
+            **quiet,
+        )
+        threads.input(
+            auth_handlers.open_thread_authenticated,
+            threads,
+            [*auth_controls, *conversation],
+            **quiet,
+        )
+        delete.click(
+            auth_handlers.delete_thread_authenticated,
+            thread_id,
+            [*auth_controls, *conversation],
+            js=delete_confirm_js,
+            **quiet,
+        )
     else:
         answer_event = {
             "fn": chat_handlers.answer,
@@ -160,21 +180,21 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
         demo.load(conversations.on_load, outputs=[alert, *conversation], **quiet).then(
             None, thread_id, js=write_url("replaceState")
         )
+        new.click(conversations.fresh, outputs=conversation, queue=False, **quiet)
+        threads.input(conversations.open_thread, threads, conversation, **quiet)
+        delete.click(
+            conversations.delete_thread,
+            thread_id,
+            conversation,
+            js=delete_confirm_js,
+            **quiet,
+        )
 
     # Every later change of conversation is a new history entry, so Back returns to it.
     thread_id.change(None, thread_id, js=write_url("pushState"))
     box.submit(chat_handlers.ask, [box, turns], [box, chat, question], queue=False).success(**answer_event)
     chat.example_select(chat_handlers.suggest, turns, [box, chat, question], queue=False).success(**answer_event)
     chat.like(chat_handlers.feedback, turns, None, queue=False)
-    new.click(conversations.fresh, outputs=conversation, queue=False, **quiet)
-    threads.input(conversations.open_thread, threads, conversation, **quiet)
-    delete.click(
-        conversations.delete_thread,
-        thread_id,
-        conversation,
-        js="(id) => (id && confirm('Delete this conversation and its evidence?')) ? id : null",
-        **quiet,
-    )
 
 
 if __name__ == "__main__":

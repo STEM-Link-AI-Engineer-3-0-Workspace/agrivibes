@@ -10,8 +10,15 @@ import httpx
 import pytest
 
 import settings
-from api.client import AccessForbidden, AgriVibeClient, AuthenticationRequired
-from api.models import AuthSessionInfo
+from api.client import (
+    AccessForbidden,
+    AgriVibeClient,
+    AuthenticationRequired,
+    BackendUnavailable,
+    ConversationConflict,
+    ConversationNotFound,
+)
+from api.models import AuthSessionInfo, Thread, ThreadSummary
 
 
 def _chat_reply_payload(message: str, thread_id: str = "t-1") -> dict:
@@ -195,6 +202,227 @@ def test_401_and_403_raise_sanitized_auth_exceptions_without_leaking_cookie():
     with pytest.raises(AccessForbidden) as exc_403:
         client.chat("Hi", thread_id="other-thread", cookie_header=secret_cookie)
     assert "super-secret-cookie-value" not in str(exc_403.value)
+
+
+# --- Thread listing, loading, and deletion (Phase 4.4.4.2) ---
+
+
+def test_delete_thread_forwards_cookie_origin_referer_and_never_manufactures_origin():
+    captured_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE"
+        assert request.url.path == "/threads/thread-abc"
+        captured_headers.append(dict(request.headers))
+        return httpx.Response(
+            204,
+            headers={"Set-Cookie": "agrivibe_session=should-not-persist; Path=/; HttpOnly"},
+        )
+
+    client = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
+
+    # With explicit browser Origin and Referer
+    result = client.delete_thread(
+        "thread-abc",
+        cookie_header="agrivibe_session=alice-tok",
+        origin="http://localhost:7860",
+        referer="http://localhost:7860/?thread=thread-abc",
+    )
+    assert result is None
+    assert captured_headers[0].get("cookie") == "agrivibe_session=alice-tok"
+    assert captured_headers[0].get("origin") == "http://localhost:7860"
+    assert captured_headers[0].get("referer") == "http://localhost:7860/?thread=thread-abc"
+    assert len(client.http.cookies) == 0
+
+    # Without Origin/Referer: client must NOT manufacture them
+    client.delete_thread("thread-abc", cookie_header="agrivibe_session=alice-tok")
+    assert "origin" not in captured_headers[1]
+    assert "referer" not in captured_headers[1]
+    assert len(client.http.cookies) == 0
+
+
+@pytest.mark.parametrize(
+    "status_code, expected_exc",
+    [
+        (401, AuthenticationRequired),
+        (403, AccessForbidden),
+        (404, ConversationNotFound),
+        (409, ConversationConflict),
+        (503, BackendUnavailable),
+    ],
+)
+def test_delete_thread_maps_error_statuses_without_leaking_cookie(status_code, expected_exc):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json={"detail": f"Error {status_code}"})
+
+    client = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
+    secret_cookie = "agrivibe_session=secret-delete-cookie"
+
+    with pytest.raises(expected_exc) as exc_info:
+        client.delete_thread(
+            "thread-1",
+            cookie_header=secret_cookie,
+            origin="http://localhost:7860",
+        )
+    assert "secret-delete-cookie" not in str(exc_info.value)
+
+
+def test_list_and_get_thread_forward_cookie_and_parse_models():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("cookie") == "agrivibe_session=alice-tok"
+        resp_headers = {"Set-Cookie": "agrivibe_session=ignored; Path=/; HttpOnly"}
+        if request.url.path == "/threads":
+            return httpx.Response(
+                200,
+                headers=resp_headers,
+                json=[
+                    {
+                        "thread_id": "t-2",
+                        "title": "Newer chat",
+                        "updated_at": "2026-12-17T10:00:00Z",
+                        "turns": 1,
+                    },
+                    {
+                        "thread_id": "t-1",
+                        "title": "Older chat",
+                        "updated_at": "2026-12-16T10:00:00Z",
+                        "turns": 2,
+                    },
+                ],
+            )
+        if request.url.path == "/threads/t-1":
+            return httpx.Response(
+                200,
+                headers=resp_headers,
+                json={
+                    "thread_id": "t-1",
+                    "title": "Older chat",
+                    "updated_at": "2026-12-16T10:00:00Z",
+                    "turns": 1,
+                    "history": [
+                        {
+                            "message": "Should I irrigate?",
+                            "answer": "Wait until tomorrow.",
+                            "tools_called": [],
+                            "requirements": None,
+                            "findings": {},
+                            "seconds": 0.0,
+                            "trace_id": None,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    client = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
+
+    summaries = client.list_threads(cookie_header="agrivibe_session=alice-tok")
+    assert [s.thread_id for s in summaries] == ["t-2", "t-1"]
+    assert all(isinstance(s, ThreadSummary) for s in summaries)
+
+    thread = client.get_thread("t-1", cookie_header="agrivibe_session=alice-tok")
+    assert isinstance(thread, Thread)
+    assert thread.thread_id == "t-1"
+    assert len(thread.history) == 1
+    assert thread.history[0].message == "Should I irrigate?"
+    assert len(client.http.cookies) == 0
+
+
+@pytest.mark.parametrize(
+    "valid_thread_id",
+    [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "thread-1",
+        "t_abc_01",
+    ],
+)
+def test_valid_thread_ids_work_for_get_and_delete_within_threads_path(valid_thread_id):
+    seen_requests: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, request.url.path, request.url.query))
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "thread_id": valid_thread_id,
+                    "title": "Valid chat",
+                    "updated_at": "2026-12-17T10:00:00Z",
+                    "turns": 0,
+                    "history": [],
+                },
+            )
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
+
+    thread = client.get_thread(valid_thread_id, cookie_header="agrivibe_session=alice-tok")
+    assert thread.thread_id == valid_thread_id
+
+    client.delete_thread(
+        valid_thread_id,
+        cookie_header="agrivibe_session=alice-tok",
+        origin="http://localhost:7860",
+    )
+
+    assert seen_requests == [
+        ("GET", f"/threads/{valid_thread_id}", b""),
+        ("DELETE", f"/threads/{valid_thread_id}", b""),
+    ]
+    for _method, path, query in seen_requests:
+        assert path.startswith("/threads/")
+        assert path.count("/") == 2
+        assert query == b""
+
+
+@pytest.mark.parametrize(
+    "bad_thread_id",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../memory/example",
+        "../auth/me",
+        "foo/../bar",
+        "a/b",
+        "a\\b",
+        "thread?x=1",
+        "thread#frag",
+        "thread with space",
+        "thread\n",
+        "..%2Fmemory%2Fexample",
+        "abc%2Fdef",
+        "abc%5Cdef",
+        "-leading-dash",
+        "a" * 129,
+    ],
+)
+def test_invalid_thread_ids_rejected_with_zero_http_requests(bad_thread_id):
+    called: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(f"{request.method} {request.url}")
+        raise AssertionError(f"Invalid thread_id must not trigger HTTP request: {request.method} {request.url}")
+
+    client = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
+    secret_cookie = "agrivibe_session=secret-cookie-val"
+
+    with pytest.raises(BackendUnavailable, match="Invalid conversation identifier") as exc_get:
+        client.get_thread(bad_thread_id, cookie_header=secret_cookie)
+    assert "secret-cookie-val" not in str(exc_get.value)
+
+    with pytest.raises(BackendUnavailable, match="Invalid conversation identifier") as exc_del:
+        client.delete_thread(
+            bad_thread_id,
+            cookie_header=secret_cookie,
+            origin="http://localhost:7860",
+        )
+    assert "secret-cookie-val" not in str(exc_del.value)
+
+    assert called == []
 
 
 # --- Settings validation for AUTH_ENABLED=true ---

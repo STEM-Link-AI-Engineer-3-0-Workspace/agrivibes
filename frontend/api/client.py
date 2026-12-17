@@ -6,7 +6,9 @@ forwarded per request via explicit headers and never persisted in the shared htt
 """
 
 import http.cookiejar
+import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -18,6 +20,10 @@ from api.models import AuthSessionInfo, ChatReply, Thread, ThreadSummary
 TIMEOUT_SECONDS = 180.0
 
 UNREADABLE = "AgriVibe sent a reply the app could not read."
+
+# Backend generates UUID4 thread IDs and accepts single-segment string IDs; forbid dots,
+# path separators, percent-encoding, query/fragment delimiters, and whitespace.
+_THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 
 
 class _RejectAllCookiesPolicy(http.cookiejar.DefaultCookiePolicy):
@@ -44,6 +50,17 @@ class AuthenticationRequired(BackendUnavailable):
 
 class AccessForbidden(BackendUnavailable):
     """The backend rejected the request with HTTP 403."""
+
+
+class ConversationConflict(BackendUnavailable):
+    """The backend rejected the request with HTTP 409 because the conversation is busy or being deleted."""
+
+
+def _encode_thread_id(thread_id: str) -> str:
+    """Validate and URL-encode a conversation thread ID as a single safe path segment."""
+    if not isinstance(thread_id, str) or not _THREAD_ID_RE.fullmatch(thread_id):
+        raise BackendUnavailable("Invalid conversation identifier.")
+    return quote(thread_id, safe="")
 
 
 def _request_headers(
@@ -152,15 +169,24 @@ class AgriVibeClient:
         """One conversation with every turn and its evidence."""
         if self.lesson2_user_id is not None:
             raise ConversationNotFound("Lesson 2 conversations cannot be reopened. Start a new one.")
+        encoded_id = _encode_thread_id(thread_id)
         headers = _request_headers(cookie_header=cookie_header)
-        return read(Thread, self._call("GET", f"/threads/{thread_id}", headers=headers))
+        return read(Thread, self._call("GET", f"/threads/{encoded_id}", headers=headers))
 
-    def delete_thread(self, thread_id: str, *, cookie_header: str | None = None) -> None:
-        """Deletes one conversation."""
+    def delete_thread(
+        self,
+        thread_id: str,
+        *,
+        cookie_header: str | None = None,
+        origin: str | None = None,
+        referer: str | None = None,
+    ) -> None:
+        """Deletes one conversation, forwarding actual browser origin headers when provided."""
         if self.lesson2_user_id is not None:
             raise BackendUnavailable("The Lesson 2 backend does not support deleting conversations.")
-        headers = _request_headers(cookie_header=cookie_header)
-        self._call("DELETE", f"/threads/{thread_id}", headers=headers)
+        encoded_id = _encode_thread_id(thread_id)
+        headers = _request_headers(cookie_header=cookie_header, origin=origin, referer=referer)
+        self._call("DELETE", f"/threads/{encoded_id}", headers=headers)
 
     def _call(self, method: str, path: str, **kwargs) -> Any:
         """Makes one request and returns its JSON body, or None for an empty one.
@@ -169,6 +195,7 @@ class AgriVibeClient:
             AuthenticationRequired: The backend answered 401.
             AccessForbidden: The backend answered 403.
             ConversationNotFound: The backend answered 404.
+            ConversationConflict: The backend answered 409.
             BackendUnavailable: The backend was down, too slow, failed or sent something unreadable.
         """
         try:
@@ -187,6 +214,10 @@ class AgriVibeClient:
                 raise AccessForbidden("You do not have permission to perform this action.") from None
             if status == 404:
                 raise ConversationNotFound("That conversation no longer exists. Start a new one.") from error
+            if status == 409:
+                raise ConversationConflict(
+                    "This conversation is currently busy or being deleted. Try again in a moment or start a new chat."
+                ) from None
             if status == 422:
                 try:
                     payload = error.response.json()

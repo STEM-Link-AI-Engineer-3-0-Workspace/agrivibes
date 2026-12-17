@@ -4,7 +4,7 @@ Security invariants:
 - Extracts only the configured session cookie from `gr.Request` per request.
 - Never stores cookies, session IDs, or tokens in `gr.State` or UI components.
 - Never logs raw cookies, tokens, or session IDs.
-- Forwards actual browser `Origin` and `Referer` headers to `/auth/logout` without manufacturing them.
+- Forwards actual browser `Origin` and `Referer` headers to state-changing endpoints without manufacturing them.
 """
 
 from __future__ import annotations
@@ -91,6 +91,7 @@ def _signed_out_updates(
         gr.Markdown(page.sign_in_prompt(expired=expired, message=message)),  # auth_prompt
         gr.Column(visible=False),  # chat_area
         gr.Button(visible=False),  # new
+        gr.Button(visible=False),  # delete
         gr.Button(visible=False),  # sign_out
         gr.Markdown(page.signed_out_farmer()),  # farmer_badge
         [],  # chat
@@ -117,13 +118,21 @@ def load_authenticated_page(request: gr.Request):
         had_cookie = extract_session_cookie(request) is not None
         return _signed_out_updates(expired=had_cookie)
 
-    alert, chat_msgs, tid, loaded_turns, top_hdr, threads_radio = conversations.on_load(request)
+    try:
+        alert, chat_msgs, tid, loaded_turns, top_hdr, threads_radio = conversations.on_load(
+            request,
+            raise_on_unauthenticated=True,
+        )
+    except AuthenticationRequired:
+        return _signed_out_updates(expired=True)
+
     return (
         alert,
         gr.Column(visible=False),  # auth_gate
         gr.Markdown(page.sign_in_prompt()),  # auth_prompt
         gr.Column(visible=True),  # chat_area
         gr.Button(visible=True),  # new
+        gr.Button(visible=settings.BACKEND_MODE != "lesson2"),  # delete
         gr.Button(visible=True),  # sign_out
         gr.Markdown(page.authenticated_farmer(session.user_id)),  # farmer_badge
         chat_msgs,
@@ -150,33 +159,54 @@ def answer_authenticated(
             raise_on_unauthenticated=True,
         )
     except AuthenticationRequired:
-        return (
-            gr.Column(visible=True),  # auth_gate
-            gr.Markdown(page.sign_in_prompt(expired=True)),  # auth_prompt
-            gr.Column(visible=False),  # chat_area
-            gr.Button(visible=False),  # new
-            gr.Button(visible=False),  # sign_out
-            gr.Markdown(page.signed_out_farmer()),  # farmer_badge
-            [],  # chat
-            None,  # thread_id
-            [],  # turns
-            page.header(None, None, None),  # top
-            gr.Radio(choices=[], value=None, visible=False),  # threads
-        )
+        return _signed_out_updates(expired=True)[1:]
 
     return (
-        gr.skip(),  # auth_gate
-        gr.skip(),  # auth_prompt
-        gr.skip(),  # chat_area
-        gr.skip(),  # new
-        gr.skip(),  # sign_out
-        gr.skip(),  # farmer_badge
+        *(gr.skip(),) * 7,
         chat_msgs,
         tid,
         new_turns,
         top_hdr,
         threads_radio,
     )
+
+
+def fresh_authenticated(request: gr.Request | None = None):
+    """Authenticated New Chat handler: resets active conversation and returns to login on 401."""
+    try:
+        result = conversations.fresh(request=request, raise_on_unauthenticated=True)
+    except AuthenticationRequired:
+        return _signed_out_updates(expired=True)[1:]
+
+    return (*(gr.skip(),) * 7, *result)
+
+
+def open_thread_authenticated(thread_id: str | None, request: gr.Request | None = None):
+    """Authenticated thread-open handler: loads saved history and returns to login on 401."""
+    try:
+        result = conversations.open_thread(
+            thread_id,
+            request=request,
+            raise_on_unauthenticated=True,
+        )
+    except AuthenticationRequired:
+        return _signed_out_updates(expired=True)[1:]
+
+    return (*(gr.skip(),) * 7, *result)
+
+
+def delete_thread_authenticated(thread_id: str | None, request: gr.Request | None = None):
+    """Authenticated thread-delete handler: forwards cookie/origin and returns to login on 401."""
+    try:
+        result = conversations.delete_thread(
+            thread_id,
+            request=request,
+            raise_on_unauthenticated=True,
+        )
+    except AuthenticationRequired:
+        return _signed_out_updates(expired=True)[1:]
+
+    return (*(gr.skip(),) * 7, *result)
 
 
 def logout(request: gr.Request | None = None):
@@ -194,35 +224,9 @@ def logout(request: gr.Request | None = None):
         pass
     except AccessForbidden:
         gr.Warning("Sign out could not be verified for this request origin.")
-        return (
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-        )
+        return (gr.skip(),) * 13
     except BackendUnavailable as error:
         gr.Warning(str(error))
-        return (
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-        )
+        return (gr.skip(),) * 13
 
     return _signed_out_updates(message="You have been signed out.")
