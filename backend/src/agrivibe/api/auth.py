@@ -40,6 +40,7 @@ class AuthMeResponse(BaseModel):
 
     authenticated: bool = True
     user_id: str
+    email: str | None = None
     session_id: str
     expires_at: str
 
@@ -318,6 +319,7 @@ async def auth_callback(
     try:
         created = await auth_store.create_session(
             user_id=claims.sub,
+            email=claims.email,
             max_age_seconds=settings.auth_session_max_age,
         )
     except AuthStoreError:
@@ -350,6 +352,7 @@ async def auth_me(
     return AuthMeResponse(
         authenticated=True,
         user_id=session.user_id,
+        email=session.email,
         session_id=str(session.session_id),
         expires_at=session.expires_at.isoformat(),
     )

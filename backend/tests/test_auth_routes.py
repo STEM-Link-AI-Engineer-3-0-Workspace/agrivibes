@@ -58,6 +58,7 @@ def _sign_id_token(
     *,
     sub: str = "cognito-sub-farmer-001",
     nonce: str,
+    email: str | None = None,
     private_key: Any = _RSA_PRIVATE,
     kid: str = "kid-route-1",
     aud: str = _CLIENT_ID,
@@ -65,7 +66,7 @@ def _sign_id_token(
     token_use: str = "id",
 ) -> str:
     now = int(time.time())
-    payload = {
+    payload: dict[str, Any] = {
         "sub": sub,
         "iss": iss or cognito_issuer_url(_REGION, _USER_POOL_ID),
         "aud": aud,
@@ -74,6 +75,8 @@ def _sign_id_token(
         "iat": now,
         "exp": now + 3600,
     }
+    if email is not None:
+        payload["email"] = email
     return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": kid})
 
 
@@ -166,12 +169,19 @@ class _FakeAuthStore:
             nonce=row["nonce"],
         )
 
-    async def create_session(self, *, user_id: str, max_age_seconds: int) -> CreatedAuthSession:
+    async def create_session(
+        self,
+        *,
+        user_id: str,
+        max_age_seconds: int,
+        email: str | None = None,
+    ) -> CreatedAuthSession:
         now = datetime.now(UTC)
         raw_token = generate_opaque_token()
         session = AuthSession(
             session_id=uuid4(),
             user_id=user_id,
+            email=email.strip() if isinstance(email, str) and email.strip() else None,
             created_at=now,
             expires_at=now + timedelta(seconds=max_age_seconds),
         )
@@ -348,7 +358,11 @@ def test_callback_success_creates_session_sets_cookie_clears_tx_cookie_and_redir
     def token_handler(request: httpx.Request) -> httpx.Response:
         form = parse_qs(request.content.decode("utf-8"))
         captured_token_request["form"] = form
-        id_token = _sign_id_token(sub="cognito-sub-farmer-777", nonce=expected_nonce_box[0])
+        id_token = _sign_id_token(
+            sub="cognito-sub-farmer-777",
+            nonce=expected_nonce_box[0],
+            email="farmer@example.com",
+        )
         return httpx.Response(200, json={"id_token": id_token, "token_type": "Bearer", "expires_in": 3600})
 
     app, store = _build_app(settings, token_handler=token_handler)
@@ -393,6 +407,7 @@ def test_callback_success_creates_session_sets_cookie_clears_tx_cookie_and_redir
     body = me_res.json()
     assert body["authenticated"] is True
     assert body["user_id"] == "cognito-sub-farmer-777"
+    assert body["email"] == "farmer@example.com"
     assert "id_token" not in body
     assert "access_token" not in body
 

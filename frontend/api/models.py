@@ -90,5 +90,6 @@ class AuthSessionInfo(BaseModel):
 
     authenticated: bool
     user_id: str
+    email: str | None = None
     session_id: str
     expires_at: datetime

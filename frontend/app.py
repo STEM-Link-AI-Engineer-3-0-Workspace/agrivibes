@@ -24,6 +24,8 @@ from handlers import chat as chat_handlers
 from handlers import conversations
 from theme.theme import AVATAR, LAUNCH
 
+_BRAND_LOGO_SVG = AVATAR.read_text(encoding="utf-8").strip()
+
 logging.basicConfig(format="%(levelname)s:     %(name)s: %(message)s")
 
 
@@ -46,7 +48,59 @@ def write_url(method: str) -> str:
 
 
 # Back and Forward change the URL without telling Gradio, so reload: on_load reads the URL again.
-RELOAD_ON_BACK = "() => { window.addEventListener('popstate', () => location.reload()); }"
+# Also wire delegated click/Escape handlers for the ChatGPT-style sidebar open/menu/delete actions.
+PAGE_INIT_JS = """() => {
+    if (!window.__agrivibeInit) {
+        window.__agrivibeInit = true;
+        const closeAllMenus = () => {
+            document.querySelectorAll('.app-thread-menu-wrap.is-open').forEach((wrap) => {
+                wrap.classList.remove('is-open');
+                const btn = wrap.querySelector('[data-action="menu"]');
+                if (btn) btn.setAttribute('aria-expanded', 'false');
+            });
+        };
+        window.addEventListener('popstate', () => location.reload());
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') closeAllMenus();
+        });
+        document.addEventListener('click', (event) => {
+            const btn = event.target && event.target.closest
+                ? event.target.closest('[data-action][data-thread-id]')
+                : null;
+            if (!btn) {
+                if (!event.target || !event.target.closest || !event.target.closest('.app-thread-menu-wrap')) {
+                    closeAllMenus();
+                }
+                return;
+            }
+            const action = btn.getAttribute('data-action');
+            const tid = btn.getAttribute('data-thread-id');
+            if (!tid) return;
+            if (action === 'menu') {
+                event.stopPropagation();
+                const wrap = btn.closest('.app-thread-menu-wrap');
+                const wasOpen = wrap && wrap.classList.contains('is-open');
+                closeAllMenus();
+                if (wrap && !wasOpen) {
+                    wrap.classList.add('is-open');
+                    btn.setAttribute('aria-expanded', 'true');
+                }
+            } else if (action === 'open') {
+                closeAllMenus();
+                window.__agrivibeOpenThreadId = tid;
+                const trigger = document.querySelector('#agrivibe-open-trigger button, #agrivibe-open-trigger');
+                if (trigger) trigger.click();
+            } else if (action === 'delete') {
+                event.stopPropagation();
+                closeAllMenus();
+                if (!confirm('Delete this conversation and its evidence?')) return;
+                window.__agrivibeDeleteThreadId = tid;
+                const trigger = document.querySelector('#agrivibe-delete-trigger button, #agrivibe-delete-trigger');
+                if (trigger) trigger.click();
+            }
+        });
+    }
+}"""
 
 
 def submit_logout_form(url: str) -> str:
@@ -67,17 +121,21 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
     turns = gr.State([])  # the open conversation's turns
     question = gr.State("")  # the question being answered, kept while the textbox is cleared
 
+    # Hidden triggers bridged from the ChatGPT-style HTML sidebar list to Gradio server handlers.
+    open_target = gr.Textbox(visible=False)
+    delete_target = gr.Textbox(visible=False)
+    open_trigger = gr.Button("Open", elem_id="agrivibe-open-trigger", elem_classes="app-hidden-trigger")
+    delete_trigger = gr.Button("Delete", elem_id="agrivibe-delete-trigger", elem_classes="app-hidden-trigger")
+
     with gr.Sidebar(width=280, elem_classes="app-sidebar"):
-        gr.Markdown("### AgriVibe")
-        new = gr.Button("New chat", variant="primary", size="sm", visible=not settings.AUTH_ENABLED)
-        threads = gr.Radio(
-            label="Conversations", choices=[], container=False, elem_classes="app-threads",
-            visible=settings.BACKEND_MODE != "lesson2" and not settings.AUTH_ENABLED,
+        gr.HTML(
+            f'<div class="app-brand"><span class="app-brand-icon" aria-hidden="true">{_BRAND_LOGO_SVG}</span><span class="app-brand-name">AgriVibe</span></div>',
+            elem_classes="app-brand-block",
         )
-        delete = gr.Button(
-            "Delete conversation",
-            variant="stop",
-            size="sm",
+        new = gr.Button("New chat", variant="primary", size="sm", visible=not settings.AUTH_ENABLED)
+        threads = gr.HTML(
+            value="",
+            elem_classes="app-threads",
             visible=settings.BACKEND_MODE != "lesson2" and not settings.AUTH_ENABLED,
         )
         gr.Markdown(
@@ -124,12 +182,13 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
 
     # What every handler that changes the open conversation returns, in this order.
     conversation = [chat, thread_id, turns, top, threads]
-    auth_controls = [auth_gate, auth_prompt, chat_area, new, delete, sign_out, farmer_badge]
+    auth_controls = [auth_gate, auth_prompt, chat_area, new, sign_out, farmer_badge]
 
     # Gradio's default overlay dims every output with "processing | 0.4s". Opening, starting and
     # deleting a conversation take well under a second, so these events show nothing while they run.
     quiet = {"show_progress": "hidden"}
-    delete_confirm_js = "(id) => (id && confirm('Delete this conversation and its evidence?')) ? id : null"
+    open_thread_js = "() => window.__agrivibeOpenThreadId || null"
+    delete_thread_js = "(_target, activeId) => [window.__agrivibeDeleteThreadId || null, activeId || null]"
 
     if settings.AUTH_ENABLED:
         answer_event = {
@@ -155,17 +214,18 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
             queue=False,
             **quiet,
         )
-        threads.input(
+        open_trigger.click(
             auth_handlers.open_thread_authenticated,
-            threads,
-            [*auth_controls, *conversation],
+            inputs=[open_target],
+            outputs=[*auth_controls, *conversation],
+            js=open_thread_js,
             **quiet,
         )
-        delete.click(
+        delete_trigger.click(
             auth_handlers.delete_thread_authenticated,
-            thread_id,
-            [*auth_controls, *conversation],
-            js=delete_confirm_js,
+            inputs=[delete_target, thread_id],
+            outputs=[*auth_controls, *conversation],
+            js=delete_thread_js,
             **quiet,
         )
     else:
@@ -181,12 +241,18 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
             None, thread_id, js=write_url("replaceState")
         )
         new.click(conversations.fresh, outputs=conversation, queue=False, **quiet)
-        threads.input(conversations.open_thread, threads, conversation, **quiet)
-        delete.click(
+        open_trigger.click(
+            conversations.open_thread,
+            inputs=[open_target],
+            outputs=conversation,
+            js=open_thread_js,
+            **quiet,
+        )
+        delete_trigger.click(
             conversations.delete_thread,
-            thread_id,
-            conversation,
-            js=delete_confirm_js,
+            inputs=[delete_target, thread_id],
+            outputs=conversation,
+            js=delete_thread_js,
             **quiet,
         )
 
@@ -198,4 +264,4 @@ with gr.Blocks(title="AgriVibe", fill_height=True) as demo:
 
 
 if __name__ == "__main__":
-    demo.launch(**LAUNCH, js=RELOAD_ON_BACK)  # reload mode (`uv run gradio app.py`) runs this too, so the theme applies in both
+    demo.launch(**LAUNCH, js=PAGE_INIT_JS)  # reload mode (`uv run gradio app.py`) runs this too, so the theme applies in both

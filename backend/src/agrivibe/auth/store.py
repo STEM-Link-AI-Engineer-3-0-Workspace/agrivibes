@@ -62,12 +62,17 @@ _SETUP_STATEMENTS: tuple[str, ...] = (
         session_id UUID PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,
         user_id TEXT NOT NULL,
+        email TEXT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
         expires_at TIMESTAMPTZ NOT NULL,
         revoked_at TIMESTAMPTZ NULL,
         CONSTRAINT auth_sessions_expiry_valid CHECK (expires_at > created_at),
         CONSTRAINT auth_sessions_user_id_nonempty CHECK (length(trim(user_id)) > 0)
     )
+    """,
+    """
+    ALTER TABLE auth_sessions
+        ADD COLUMN IF NOT EXISTS email TEXT NULL
     """,
     """
     CREATE INDEX IF NOT EXISTS auth_sessions_user_id_idx
@@ -171,6 +176,7 @@ _INSERT_SESSION_SQL = """
         session_id,
         token_hash,
         user_id,
+        email,
         created_at,
         expires_at
     )
@@ -178,14 +184,15 @@ _INSERT_SESSION_SQL = """
         %s,
         %s,
         %s,
+        %s,
         CURRENT_TIMESTAMP,
         CURRENT_TIMESTAMP + make_interval(secs => %s)
     )
-    RETURNING session_id, user_id, created_at, expires_at
+    RETURNING session_id, user_id, email, created_at, expires_at
 """
 
 _SELECT_SESSION_SQL = """
-    SELECT session_id, user_id, created_at, expires_at
+    SELECT session_id, user_id, email, created_at, expires_at
     FROM auth_sessions
     WHERE token_hash = %s
       AND revoked_at IS NULL
@@ -370,6 +377,7 @@ class AuthSession:
     user_id: str
     created_at: datetime
     expires_at: datetime
+    email: str | None = None
 
 
 @dataclass(frozen=True)
@@ -622,10 +630,12 @@ class PostgresAuthStore:
         *,
         user_id: str,
         max_age_seconds: int,
+        email: str | None = None,
     ) -> CreatedAuthSession:
         """Create a server-side session for a verified Cognito `sub`, returning the raw token once."""
         validated_sub = _validate_user_id(user_id)
         max_age = _require_positive_seconds(max_age_seconds, "max_age_seconds")
+        cleaned_email = email.strip() if isinstance(email, str) and email.strip() else None
 
         session_id = uuid4()
         raw_token = generate_opaque_token()
@@ -636,7 +646,7 @@ class PostgresAuthStore:
                 async with self._pool.connection(timeout=self._timeout) as conn:
                     cur = await conn.execute(
                         _INSERT_SESSION_SQL,
-                        (session_id, token_hash, validated_sub, max_age),
+                        (session_id, token_hash, validated_sub, cleaned_email, max_age),
                     )
                     row = await cur.fetchone()
         except (psycopg.Error, PoolTimeout, TimeoutError):
@@ -650,6 +660,7 @@ class PostgresAuthStore:
             user_id=row["user_id"],
             created_at=row["created_at"],
             expires_at=row["expires_at"],
+            email=row.get("email"),
         )
         return CreatedAuthSession(session=session, raw_token=raw_token)
 
@@ -674,6 +685,7 @@ class PostgresAuthStore:
             user_id=row["user_id"],
             created_at=row["created_at"],
             expires_at=row["expires_at"],
+            email=row.get("email"),
         )
 
     async def revoke_session(self, raw_token: str) -> bool:

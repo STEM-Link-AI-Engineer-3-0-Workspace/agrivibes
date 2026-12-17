@@ -501,3 +501,31 @@ def test_settings_module_startup_validation_for_auth_enabled_and_disabled(monkey
     importlib.reload(settings)
     assert settings.AUTH_ENABLED is False
     assert settings.PUBLIC_API is None
+
+
+def test_auth_me_parses_and_retains_verified_email_and_handles_missing_email():
+    def handler(request: httpx.Request) -> httpx.Response:
+        cookie = request.headers.get("cookie")
+        if cookie == "agrivibe_session=with-email":
+            payload = _me_payload("cognito-sub-alice")
+            payload["email"] = "alice@example.com"
+            return httpx.Response(200, json=payload)
+        if cookie == "agrivibe_session=null-email":
+            payload = _me_payload("cognito-sub-legacy")
+            payload["email"] = None
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, json=_me_payload("cognito-sub-omitted"))
+
+    client = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
+
+    with_email = client.auth_me(cookie_header="agrivibe_session=with-email")
+    assert with_email.email == "alice@example.com"
+    assert with_email.user_id == "cognito-sub-alice"
+
+    null_email = client.auth_me(cookie_header="agrivibe_session=null-email")
+    assert null_email.email is None
+    assert null_email.user_id == "cognito-sub-legacy"
+
+    omitted_email = client.auth_me(cookie_header="agrivibe_session=omitted")
+    assert omitted_email.email is None
+    assert omitted_email.user_id == "cognito-sub-omitted"

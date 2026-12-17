@@ -33,15 +33,15 @@ def thread_list(
     *,
     raise_on_unauthenticated: bool = False,
 ):
-    """The sidebar's conversations, freshly loaded, with one selected. Unchanged if the backend is down."""
+    """The sidebar's conversations, freshly loaded, with one highlighted. Unchanged if the backend is down."""
     if settings.BACKEND_MODE == "lesson2":
-        return gr.Radio(choices=[], value=None, visible=False)
+        return gr.HTML(value="", visible=False)
     try:
         if settings.AUTH_ENABLED:
             threads = client.agrivibe.list_threads(cookie_header=_cookie_for(request))
         else:
             threads = client.agrivibe.list_threads()
-        return gr.Radio(choices=page.thread_choices(threads), value=selected, visible=True)
+        return gr.HTML(value=page.thread_list_html(threads, selected=selected), visible=True)
     except AuthenticationRequired:
         if raise_on_unauthenticated:
             raise
@@ -136,11 +136,17 @@ def open_thread(
 
 def delete_thread(
     thread_id: str | None,
+    active_thread_id: str | None = None,
     request: gr.Request | None = None,
     *,
     raise_on_unauthenticated: bool = False,
 ):
-    """Deletes the open conversation, after the browser asked the farmer to confirm."""
+    """Deletes one conversation (active or inactive), after the browser asked the farmer to confirm.
+
+    - If the deleted conversation is active (or `active_thread_id` is omitted), starts a new chat.
+    - If an inactive conversation is deleted from the sidebar, keeps the active chat open and
+      refreshes only the sidebar list.
+    """
     if not thread_id:
         return (gr.skip(),) * 5
     try:
@@ -167,4 +173,12 @@ def delete_thread(
         gr.Warning(str(error))
         return (gr.skip(),) * 5
     gr.Info("Conversation deleted.")
+    if active_thread_id and active_thread_id != thread_id:
+        return (
+            gr.skip(),
+            gr.skip(),
+            gr.skip(),
+            gr.skip(),
+            thread_list(active_thread_id, request=request, raise_on_unauthenticated=raise_on_unauthenticated),
+        )
     return fresh(request=request, raise_on_unauthenticated=raise_on_unauthenticated)

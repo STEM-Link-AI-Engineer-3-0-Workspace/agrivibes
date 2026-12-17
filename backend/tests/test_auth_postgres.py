@@ -657,3 +657,80 @@ def test_cleanup_expired_respects_explicit_retention_periods(postgres_schema_url
             assert sess_ids_final == {sess_active.session.session_id}
 
     asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_auth_session_email_persistence_and_legacy_schema_migration():
+    """Idempotent email column migration preserves legacy sessions and persists verified emails across restarts."""
+    with isolated_postgres_schema() as url:
+
+        async def run():
+            cipher = _make_cipher()
+            legacy_raw_token = generate_opaque_token()
+            legacy_token_hash = hash_token(legacy_raw_token)
+
+            # Simulate a pre-migration auth_sessions table without the email column.
+            async with database_resources(url) as (pool, _, _):
+                async with pool.connection() as conn:
+                    await conn.execute(
+                        """
+                        CREATE TABLE auth_sessions (
+                            session_id TEXT PRIMARY KEY,
+                            token_hash TEXT NOT NULL UNIQUE,
+                            user_id TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            expires_at TIMESTAMPTZ NOT NULL,
+                            revoked_at TIMESTAMPTZ NULL
+                        )
+                        """
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO auth_sessions (session_id, token_hash, user_id, expires_at)
+                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP + INTERVAL '1 hour')
+                        """,
+                        ("legacy-session-1", legacy_token_hash, "legacy-farmer"),
+                    )
+
+                auth = PostgresAuthStore(pool, cipher)
+                await auth.setup()
+                await auth.setup()  # idempotent migration
+
+                legacy_session = await auth.get_session(legacy_raw_token)
+                assert legacy_session is not None
+                assert legacy_session.user_id == "legacy-farmer"
+                assert legacy_session.email is None
+
+                alice = await auth.create_session(
+                    user_id="farmer-alice",
+                    email="  alice@example.com  ",
+                    max_age_seconds=3600,
+                )
+                blank = await auth.create_session(
+                    user_id="farmer-blank",
+                    email="   ",
+                    max_age_seconds=3600,
+                )
+                assert alice.session.email == "alice@example.com"
+                assert blank.session.email is None
+
+            # Verify persistence across a fresh connection pool (simulated restart).
+            async with database_resources(url) as (pool, _, _):
+                auth = PostgresAuthStore(pool, cipher)
+
+                alice_after = await auth.get_session(alice.raw_token)
+                assert alice_after is not None
+                assert alice_after.user_id == "farmer-alice"
+                assert alice_after.email == "alice@example.com"
+
+                blank_after = await auth.get_session(blank.raw_token)
+                assert blank_after is not None
+                assert blank_after.user_id == "farmer-blank"
+                assert blank_after.email is None
+
+                legacy_after = await auth.get_session(legacy_raw_token)
+                assert legacy_after is not None
+                assert legacy_after.user_id == "legacy-farmer"
+                assert legacy_after.email is None
+
+        asyncio.run(run())

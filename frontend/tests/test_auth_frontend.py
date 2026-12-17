@@ -45,10 +45,15 @@ def _chat_reply(message: str, thread_id: str = "t-auth-1") -> dict:
     }
 
 
-def _me_payload(user_id: str, session_id: str = "sess-secret-uuid-9999") -> dict:
+def _me_payload(
+    user_id: str,
+    session_id: str = "sess-secret-uuid-9999",
+    email: str | None = None,
+) -> dict:
     return {
         "authenticated": True,
         "user_id": user_id,
+        "email": email,
         "session_id": session_id,
         "expires_at": "2026-12-16T22:00:00+00:00",
     }
@@ -96,14 +101,13 @@ def test_load_authenticated_page_shows_login_panel_when_unauthenticated(monkeypa
         auth_prompt,
         chat_area,
         new_btn,
-        delete_btn,
         sign_out,
         farmer_badge,
         chat_msgs,
         tid,
         turns,
         _top,
-        threads_radio,
+        threads_html,
     ) = auth_handlers.load_authenticated_page(_fake_request())
 
     assert alert.visible is False
@@ -111,11 +115,10 @@ def test_load_authenticated_page_shows_login_panel_when_unauthenticated(monkeypa
     assert "Sign in to AgriVibe" in auth_prompt.value
     assert chat_area.visible is False
     assert new_btn.visible is False
-    assert delete_btn.visible is False
     assert sign_out.visible is False
     assert "Not signed in" in farmer_badge.value
     assert chat_msgs == [] and tid is None and turns == []
-    assert threads_radio.visible is False
+    assert threads_html.visible is False
 
 
 def test_load_authenticated_page_shows_chat_and_verified_identity_without_leaking_secrets(monkeypatch):
@@ -127,7 +130,14 @@ def test_load_authenticated_page_shows_chat_and_verified_identity_without_leakin
             return httpx.Response(200, json={"status": "ok"})
         if req.url.path == "/auth/me":
             assert req.headers.get("cookie") == "agrivibe_session=raw-secret-cookie-abc"
-            return httpx.Response(200, json=_me_payload("cognito-sub-alice", session_id="secret-sess-id-123"))
+            return httpx.Response(
+                200,
+                json=_me_payload(
+                    "cognito-sub-alice",
+                    session_id="secret-sess-id-123",
+                    email="alice@example.com",
+                ),
+            )
         raise AssertionError(f"Unexpected path: {req.url.path}")
 
     monkeypatch.setattr(
@@ -142,26 +152,48 @@ def test_load_authenticated_page_shows_chat_and_verified_identity_without_leakin
         _auth_prompt,
         chat_area,
         new_btn,
-        delete_btn,
         sign_out,
         farmer_badge,
         _chat_msgs,
         _tid,
         _turns,
         _top,
-        threads_radio,
+        threads_html,
     ) = auth_handlers.load_authenticated_page(_fake_request(cookies={"agrivibe_session": "raw-secret-cookie-abc"}))
 
     assert alert.visible is False
     assert auth_gate.visible is False
     assert chat_area.visible is True
     assert new_btn.visible is True
-    assert delete_btn.visible is False
     assert sign_out.visible is True
-    assert threads_radio.visible is False
-    assert "cognito-sub-alice" in farmer_badge.value
+    assert threads_html.visible is False
+    assert "alice@example.com" in farmer_badge.value
+    assert "cognito-sub-alice" not in farmer_badge.value
     assert "raw-secret-cookie-abc" not in farmer_badge.value
     assert "secret-sess-id-123" not in farmer_badge.value
+
+
+def test_load_authenticated_page_falls_back_to_signed_in_when_email_missing_never_exposing_user_id(monkeypatch):
+    monkeypatch.setattr(settings, "AUTH_ENABLED", True)
+    monkeypatch.setattr(settings, "BACKEND_MODE", "lesson2")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/auth/me":
+            return httpx.Response(200, json=_me_payload("cognito-sub-internal-only", email=None))
+        raise AssertionError(f"Unexpected path: {req.url.path}")
+
+    monkeypatch.setattr(
+        client,
+        "agrivibe",
+        AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True),
+    )
+
+    res = auth_handlers.load_authenticated_page(_fake_request(cookies={"agrivibe_session": "tok-no-email"}))
+    farmer_badge = res[6]
+    assert farmer_badge.value == "**Signed in**"
+    assert "cognito-sub-internal-only" not in farmer_badge.value
 
 
 def test_load_authenticated_page_returns_expired_prompt_on_401(monkeypatch):
@@ -180,7 +212,7 @@ def test_load_authenticated_page_returns_expired_prompt_on_401(monkeypatch):
         AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True),
     )
 
-    _, auth_gate, auth_prompt, chat_area, _, delete_btn, sign_out, farmer_badge, *_ = auth_handlers.load_authenticated_page(
+    _, auth_gate, auth_prompt, chat_area, _, sign_out, farmer_badge, *_ = auth_handlers.load_authenticated_page(
         _fake_request(cookies={"agrivibe_session": "expired-cookie-xyz"})
     )
 
@@ -188,7 +220,6 @@ def test_load_authenticated_page_returns_expired_prompt_on_401(monkeypatch):
     assert "expired" in auth_prompt.value.lower()
     assert "expired-cookie-xyz" not in auth_prompt.value
     assert chat_area.visible is False
-    assert delete_btn.visible is False
     assert sign_out.visible is False
     assert "Not signed in" in farmer_badge.value
 
@@ -223,15 +254,15 @@ def test_answer_authenticated_handles_401_and_403_and_never_logs_cookie_or_stati
     caplog.clear()
     with caplog.at_level("INFO", logger="agrivibe.ui"):
         res_ok = auth_handlers.answer_authenticated("How is my paddy?", None, [], request=req)
-    assert res_ok[8] == "t-alice-1"
+    assert res_ok[7] == "t-alice-1"
     assert "super-secret-alice-cookie" not in caplog.text
     assert settings.FARMER_ID not in caplog.text
 
     # 403 Forbidden (keeps user signed in, shows permission message, drops contested thread_id)
     mode["status"] = 403
     res_403 = auth_handlers.answer_authenticated("Foreign thread", "bob-thread", [], request=req)
-    assert res_403[8] is None
-    assert "permission" in res_403[7][-1]["content"].lower()
+    assert res_403[7] is None
+    assert "permission" in res_403[6][-1]["content"].lower()
 
     # 401 Expired session mid-chat -> returns user to sign-in panel and clears state
     mode["status"] = 401
@@ -241,24 +272,22 @@ def test_answer_authenticated_handles_401_and_403_and_never_logs_cookie_or_stati
         auth_prompt,
         chat_area,
         new_btn,
-        delete_btn,
         sign_out,
         farmer_badge,
         chat_msgs,
         tid,
         turns,
         _,
-        threads_radio,
+        threads_html,
     ) = res_401
     assert auth_gate.visible is True
     assert "expired" in auth_prompt.value.lower()
     assert chat_area.visible is False
     assert new_btn.visible is False
-    assert delete_btn.visible is False
     assert sign_out.visible is False
     assert "Not signed in" in farmer_badge.value
     assert chat_msgs == [] and tid is None and turns == []
-    assert threads_radio.visible is False
+    assert threads_html.visible is False
 
 
 # --- Logout Origin forwarding & missing Origin handling ---
@@ -300,8 +329,7 @@ def test_logout_forwards_actual_browser_origin_and_handles_missing_origin_safely
     assert seen_headers[1].get("cookie") == "agrivibe_session=tok-1"
     assert res_ok[1].visible is True  # auth_gate visible
     assert res_ok[3].visible is False  # chat_area hidden
-    assert res_ok[5].visible is False  # delete hidden
-    assert res_ok[6].visible is False  # sign_out hidden
+    assert res_ok[5].visible is False  # sign_out hidden
     assert "signed out" in res_ok[2].value.lower()
 
 
@@ -320,9 +348,9 @@ def test_two_users_sharing_same_gradio_process_stay_isolated(monkeypatch):
         if req.url.path == "/auth/me":
             barrier.wait(timeout=5)
             if cookie == "agrivibe_session=alice-tok":
-                return httpx.Response(200, json=_me_payload("cognito-sub-alice"))
+                return httpx.Response(200, json=_me_payload("cognito-sub-alice", email="alice@example.com"))
             if cookie == "agrivibe_session=bob-tok":
-                return httpx.Response(200, json=_me_payload("cognito-sub-bob"))
+                return httpx.Response(200, json=_me_payload("cognito-sub-bob", email="bob@example.com"))
         return httpx.Response(401, json={"detail": "Authentication required."})
 
     shared = AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True)
@@ -337,10 +365,12 @@ def test_two_users_sharing_same_gradio_process_stay_isolated(monkeypatch):
         res_a = fut_a.result()
         res_b = fut_b.result()
 
-    assert "cognito-sub-alice" in res_a[7].value
-    assert "cognito-sub-bob" not in res_a[7].value
-    assert "cognito-sub-bob" in res_b[7].value
-    assert "cognito-sub-alice" not in res_b[7].value
+    assert "alice@example.com" in res_a[6].value
+    assert "bob@example.com" not in res_a[6].value
+    assert "cognito-sub-alice" not in res_a[6].value
+    assert "bob@example.com" in res_b[6].value
+    assert "alice@example.com" not in res_b[6].value
+    assert "cognito-sub-bob" not in res_b[6].value
     assert len(shared.http.cookies) == 0
 
 
@@ -471,35 +501,36 @@ def test_authenticated_fullstack_load_shows_sidebar_and_delete_button_and_reopen
         AgriVibeClient("http://backend:8000", transport=httpx.MockTransport(handler), auth_enabled=True),
     )
 
-    # 1. Plain load: sidebar & delete visible, newest-first choices, no active thread
+    # 1. Plain load: sidebar visible, newest-first items with per-item delete buttons, no active thread
     res_plain = auth_handlers.load_authenticated_page(
         _fake_request(cookies={"agrivibe_session": "alice-tok"})
     )
-    assert res_plain[5].visible is True  # delete button visible
-    assert res_plain[9] is None  # thread_id
-    threads_radio = res_plain[12]
-    assert threads_radio.visible is True
-    assert threads_radio.choices == [("Fertilizer advice", "t-newest"), ("Paddy sowing", "t-older")]
-    assert threads_radio.value is None
+    assert res_plain[8] is None  # thread_id
+    threads_html = res_plain[11]
+    assert threads_html.visible is True
+    assert threads_html.value.index("Fertilizer advice") < threads_html.value.index("Paddy sowing")
+    assert 'data-action="delete" data-thread-id="t-newest"' in threads_html.value
+    assert 'data-action="delete" data-thread-id="t-older"' in threads_html.value
+    assert "is-active" not in threads_html.value
 
-    # 2. Refresh with existing ?thread=t-newest: reopens saved thread and selects it
+    # 2. Refresh with existing ?thread=t-newest: reopens saved thread and highlights it as active
     res_reopen = auth_handlers.load_authenticated_page(
         _fake_request(cookies={"agrivibe_session": "alice-tok"}, query_params={"thread": "t-newest"})
     )
-    assert res_reopen[9] == "t-newest"
-    assert res_reopen[8][0]["content"] == "When to apply urea?"
-    assert res_reopen[8][-1]["content"] == "Apply at tillering."
-    assert res_reopen[12].visible is True
-    assert res_reopen[12].value == "t-newest"
+    assert res_reopen[8] == "t-newest"
+    assert res_reopen[7][0]["content"] == "When to apply urea?"
+    assert res_reopen[7][-1]["content"] == "Apply at tillering."
+    assert res_reopen[11].visible is True
+    assert 'class="app-thread-item is-active" data-thread-id="t-newest"' in res_reopen[11].value
 
     # 3. Refresh with deleted ?thread=t-deleted: falls back to fresh while keeping sidebar visible
     res_fallback = auth_handlers.load_authenticated_page(
         _fake_request(cookies={"agrivibe_session": "alice-tok"}, query_params={"thread": "t-deleted"})
     )
-    assert res_fallback[9] is None
-    assert res_fallback[8] == []
-    assert res_fallback[12].visible is True
-    assert res_fallback[12].value is None
+    assert res_fallback[8] is None
+    assert res_fallback[7] == []
+    assert res_fallback[11].visible is True
+    assert "is-active" not in res_fallback[11].value
 
 
 def test_authenticated_open_switch_and_new_chat_handlers(monkeypatch):
@@ -530,37 +561,44 @@ def test_authenticated_open_switch_and_new_chat_handlers(monkeypatch):
 
     # Open thread A
     res_a = auth_handlers.open_thread_authenticated("t-a", request=req)
-    assert res_a[8] == "t-a"
-    assert res_a[7][0]["content"] == "Hello A"
-    assert res_a[11].visible is True and res_a[11].value == "t-a"
+    assert res_a[7] == "t-a"
+    assert res_a[6][0]["content"] == "Hello A"
+    assert res_a[10].visible is True
+    assert 'class="app-thread-item is-active" data-thread-id="t-a"' in res_a[10].value
 
     # Switch to thread B
     res_b = auth_handlers.open_thread_authenticated("t-b", request=req)
-    assert res_b[8] == "t-b"
-    assert res_b[7][0]["content"] == "Hello B"
-    assert res_b[11].visible is True and res_b[11].value == "t-b"
+    assert res_b[7] == "t-b"
+    assert res_b[6][0]["content"] == "Hello B"
+    assert res_b[10].visible is True
+    assert 'class="app-thread-item is-active" data-thread-id="t-b"' in res_b[10].value
 
-    # Start a new chat
+    # Start a new chat: preserves previous conversations in sidebar history
     res_new = auth_handlers.fresh_authenticated(request=req)
-    assert res_new[7] == []
-    assert res_new[8] is None
-    assert res_new[9] == []
-    assert res_new[11].visible is True and res_new[11].value is None
+    assert res_new[6] == []
+    assert res_new[7] is None
+    assert res_new[8] == []
+    assert res_new[10].visible is True
+    assert "Chat A" in res_new[10].value and "Chat B" in res_new[10].value
+    assert "is-active" not in res_new[10].value
 
 
-def test_authenticated_delete_forwards_origin_and_handles_errors_safely(monkeypatch):
+def test_authenticated_delete_forwards_origin_handles_active_and_inactive_and_never_touches_memory(monkeypatch):
     monkeypatch.setattr(settings, "AUTH_ENABLED", True)
     monkeypatch.setattr(settings, "BACKEND_MODE", "fullstack")
     warnings: list[str] = []
     infos: list[str] = []
     seen_delete_headers: list[dict[str, str]] = []
+    seen_paths: list[str] = []
     monkeypatch.setattr(gr, "Warning", lambda msg, *a, **k: warnings.append(msg))
     monkeypatch.setattr(gr, "Info", lambda msg, *a, **k: infos.append(msg))
 
     state = {"delete_status": 204, "threads": [_thread_summary("t-keep", "Remaining chat")]}
 
     def handler(req: httpx.Request) -> httpx.Response:
+        seen_paths.append(f"{req.method} {req.url.path}")
         if req.method == "DELETE":
+            assert not req.url.path.startswith("/memory/"), "Deleting a thread must never delete farmer memory"
             seen_delete_headers.append(dict(req.headers))
             if state["delete_status"] == 204:
                 return httpx.Response(204)
@@ -580,42 +618,51 @@ def test_authenticated_delete_forwards_origin_and_handles_errors_safely(monkeypa
         headers={"origin": "http://localhost:7860", "referer": "http://localhost:7860/?thread=t-del"},
     )
 
-    # 1. Successful delete forwards Cookie, Origin, Referer and resets conversation
-    res_ok = auth_handlers.delete_thread_authenticated("t-del", request=req_with_origin)
+    # 1. Deleting active thread forwards Cookie, Origin, Referer and starts a new chat
+    res_ok = auth_handlers.delete_thread_authenticated("t-del", "t-del", request=req_with_origin)
     assert seen_delete_headers[0].get("cookie") == "agrivibe_session=alice-tok"
     assert seen_delete_headers[0].get("origin") == "http://localhost:7860"
     assert seen_delete_headers[0].get("referer") == "http://localhost:7860/?thread=t-del"
-    assert res_ok[7] == [] and res_ok[8] is None and res_ok[9] == []
-    assert res_ok[11].choices == [("Remaining chat", "t-keep")]
+    assert res_ok[6] == [] and res_ok[7] is None and res_ok[8] == []
+    assert "Remaining chat" in res_ok[10].value
     assert len(infos) == 1
 
-    # 2. Missing Origin: never manufactures Origin; 403 surfaces warning and leaves chat intact
+    # 2. Deleting an INACTIVE thread keeps the active chat open and refreshes only the sidebar
+    res_inactive = auth_handlers.delete_thread_authenticated("t-other", "t-keep", request=req_with_origin)
+    assert res_inactive[6] == gr.skip() and res_inactive[7] == gr.skip() and res_inactive[8] == gr.skip()
+    assert 'class="app-thread-item is-active" data-thread-id="t-keep"' in res_inactive[10].value
+
+    # 3. Missing Origin: never manufactures Origin; 403 surfaces warning and leaves chat intact
     state["delete_status"] = 403
     res_403 = auth_handlers.delete_thread_authenticated(
         "t-keep",
+        "t-keep",
         request=_fake_request(cookies={"agrivibe_session": "alice-tok"}, headers={}),
     )
-    assert "origin" not in seen_delete_headers[1]
-    assert res_403[8] == gr.skip()
+    assert "origin" not in seen_delete_headers[2]
+    assert res_403[7] == gr.skip()
     assert len(warnings) == 1
 
-    # 3. 409 Conflict (busy/deleting): surfaces warning and leaves chat intact
+    # 4. 409 Conflict (busy/deleting): surfaces warning and leaves chat intact
     state["delete_status"] = 409
-    res_409 = auth_handlers.delete_thread_authenticated("t-keep", request=req_with_origin)
-    assert res_409[8] == gr.skip()
+    res_409 = auth_handlers.delete_thread_authenticated("t-keep", "t-keep", request=req_with_origin)
+    assert res_409[7] == gr.skip()
     assert len(warnings) == 2
     assert "busy" in warnings[-1].lower() or "deleting" in warnings[-1].lower()
 
-    # 4. 503 Unavailable: surfaces warning and leaves chat intact
+    # 5. 503 Unavailable: surfaces warning and leaves chat intact
     state["delete_status"] = 503
-    res_503 = auth_handlers.delete_thread_authenticated("t-keep", request=req_with_origin)
-    assert res_503[8] == gr.skip()
+    res_503 = auth_handlers.delete_thread_authenticated("t-keep", "t-keep", request=req_with_origin)
+    assert res_503[7] == gr.skip()
     assert len(warnings) == 3
 
-    # 5. 404 Already deleted: treated as cleanly deleted and resets to fresh
+    # 6. 404 Already deleted: treated as cleanly deleted and resets to fresh
     state["delete_status"] = 404
-    res_404 = auth_handlers.delete_thread_authenticated("t-gone", request=req_with_origin)
-    assert res_404[7] == [] and res_404[8] is None
+    res_404 = auth_handlers.delete_thread_authenticated("t-gone", "t-gone", request=req_with_origin)
+    assert res_404[6] == [] and res_404[7] is None
+
+    # Confirm no /memory/ endpoint was ever called during thread deletion
+    assert not any("/memory/" in p for p in seen_paths)
 
 
 def test_authenticated_thread_handlers_return_to_sign_in_gate_on_401(monkeypatch):
@@ -637,7 +684,7 @@ def test_authenticated_thread_handlers_return_to_sign_in_gate_on_401(monkeypatch
 
     for res in (
         auth_handlers.open_thread_authenticated("t-1", request=req),
-        auth_handlers.delete_thread_authenticated("t-1", request=req),
+        auth_handlers.delete_thread_authenticated("t-1", "t-1", request=req),
         auth_handlers.fresh_authenticated(request=req),
     ):
         (
@@ -645,21 +692,65 @@ def test_authenticated_thread_handlers_return_to_sign_in_gate_on_401(monkeypatch
             auth_prompt,
             chat_area,
             new_btn,
-            delete_btn,
             sign_out,
             farmer_badge,
             chat_msgs,
             tid,
             turns,
             _top,
-            threads_radio,
+            threads_html,
         ) = res
         assert auth_gate.visible is True
         assert "expired" in auth_prompt.value.lower()
         assert chat_area.visible is False
         assert new_btn.visible is False
-        assert delete_btn.visible is False
         assert sign_out.visible is False
         assert "Not signed in" in farmer_badge.value
         assert chat_msgs == [] and tid is None and turns == []
-        assert threads_radio.visible is False
+        assert threads_html.visible is False
+
+
+def test_sidebar_init_js_handles_three_dot_menu_outside_click_propagation_and_delete_confirm():
+    from pathlib import Path
+
+    js = frontend_app.PAGE_INIT_JS
+    # Menu toggle and independent per-row open/close
+    assert "action === 'menu'" in js
+    assert "wrap.classList.add('is-open')" in js
+    assert "aria-expanded" in js
+    # Outside click and Escape close all open menus
+    assert "closeAllMenus" in js
+    assert "event.key === 'Escape'" in js
+    assert ".app-thread-menu-wrap" in js
+    # Event propagation stopped so clicking dots or Delete never opens the conversation
+    assert js.count("event.stopPropagation()") >= 2
+    # Confirmation dialog before delete
+    assert "confirm('Delete this conversation and its evidence?')" in js
+    assert "agrivibe-open-trigger" in js
+    assert "agrivibe-delete-trigger" in js
+
+    css = (Path(__file__).resolve().parents[1] / "theme" / "style.css").read_text(encoding="utf-8")
+    assert ".app-thread-dropdown" in css
+    assert "display: none;" in css
+    assert ".app-thread-menu-wrap.is-open .app-thread-dropdown" in css
+    assert "color: #EF4444;" in css
+
+
+def test_chat_scrollbar_hidden_without_disabling_scrolling():
+    from pathlib import Path
+    import re
+
+    css = (Path(__file__).resolve().parents[1] / "theme" / "style.css").read_text(encoding="utf-8")
+
+    # Targets only the chat scroll containers, hiding the scrollbar in Firefox and Chromium/WebKit.
+    assert ".app-chat .bubble-wrap" in css
+    assert ".app-chat .panel-wrap" in css
+    assert "scrollbar-width: none;" in css
+    assert ".app-chat .bubble-wrap::-webkit-scrollbar" in css
+    assert ".app-chat .panel-wrap::-webkit-scrollbar" in css
+
+    # Must NEVER set overflow: hidden or overflow-y: hidden on the chat scroll containers.
+    for match in re.finditer(r"([^{}]*\.app-chat[^{}]*)\{([^}]*)\}", css):
+        body = match.group(2).lower()
+        assert "overflow: hidden" not in body
+        assert "overflow-y: hidden" not in body

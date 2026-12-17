@@ -118,7 +118,9 @@ def test_answer_fills_the_chat_the_header_and_the_sidebar(fake, caplog):
     assert any(m["content"] == "Wait. Heavy rain is expected. [1]" for m in messages)  # the citation became [1]
     assert "Used 1 source" in text(messages)
     assert "Should I spray?" in header and "SL-PADDY-SAT-FAIL" in header
-    assert threads.value == "thread-1" and threads.choices[0] == ("Should I spray?", "thread-1")
+    assert 'data-thread-id="thread-1"' in threads.value
+    assert "Should I spray?" in threads.value
+    assert "is-active" in threads.value
     assert '"farmer_id": "frm_7f3a9c2e"' in caplog.text
     assert '"specialists": {"weather": "ok", "farm_context": "no_data", "knowledge": "ok"}' in caplog.text
 
@@ -159,7 +161,8 @@ def test_the_url_reopens_its_conversation(fake):
     alert, _, thread_id, turns, header, threads = conversations.on_load(opening("thread-1"))
 
     assert alert.visible is False and thread_id == "thread-1" and len(turns) == 2
-    assert "Backend online" in header and threads.value == "thread-1"
+    assert "Backend online" in header
+    assert 'class="app-thread-item is-active" data-thread-id="thread-1"' in threads.value
 
 
 def test_a_url_conversation_that_is_gone_starts_fresh(fake):
@@ -190,15 +193,26 @@ def test_an_offline_backend_shows_the_alert_and_keeps_the_url_conversation(fake)
 def test_deleting_clears_the_conversation(fake):
     client = fake(threads=[])
 
-    messages, thread_id, turns, *_ = conversations.delete_thread("thread-1")
+    messages, thread_id, turns, *_ = conversations.delete_thread("thread-1", "thread-1")
 
     assert ("delete_thread", "thread-1") in client.calls
     assert messages == [] and thread_id is None and turns == []
 
 
+def test_deleting_an_inactive_conversation_keeps_active_chat_and_refreshes_sidebar(fake):
+    client = fake(threads=[SUMMARY])
+
+    messages, thread_id, turns, header, threads_html = conversations.delete_thread("thread-2", "thread-1")
+
+    assert ("delete_thread", "thread-2") in client.calls
+    assert messages == gr.skip() and thread_id == gr.skip() and turns == gr.skip() and header == gr.skip()
+    assert threads_html.visible is True
+    assert 'class="app-thread-item is-active" data-thread-id="thread-1"' in threads_html.value
+
+
 def test_cancelling_the_delete_does_nothing(fake):
     client = fake()
-    conversations.delete_thread(None)  # the browser's confirm returned null
+    conversations.delete_thread(None, "thread-1")  # the browser's confirm returned null
     assert client.calls == []
 
 
@@ -214,7 +228,7 @@ def test_lesson2_answer_keeps_the_active_chat_without_a_saved_thread_list(fake, 
     messages, thread_id, turns, _, threads = chat.answer("Should I spray?", None, [])
 
     assert messages and thread_id == "thread-1" and turns == [REPLY]
-    assert threads.visible is False and threads.value is None
+    assert threads.visible is False and threads.value == ""
 
 
 # 👍/👎 (Lesson 3)
@@ -280,14 +294,15 @@ def test_authenticated_chat_404_forwards_cookie_to_refresh_sidebar(monkeypatch):
     req = SimpleNamespace(cookies={"agrivibe_session": "alice-tok"}, headers={}, query_params={})
 
     res = auth_handlers.answer_authenticated("Hi", "deleted-thread", [TURN], request=req)
-    chat_msgs, tid, new_turns, _header, threads_radio = res[7:]
+    chat_msgs, tid, new_turns, _header, threads_html = res[6:]
 
     assert seen_threads_cookies == ["agrivibe_session=alice-tok"]
     assert "no longer exists" in chat_msgs[-1]["content"]
     assert tid is None and new_turns == []
-    assert threads_radio.visible is True
-    assert threads_radio.value is None
-    assert threads_radio.choices == [("Remaining chat", "thread-remaining")]
+    assert threads_html.visible is True
+    assert 'data-thread-id="thread-remaining"' in threads_html.value
+    assert "Remaining chat" in threads_html.value
+    assert "is-active" not in threads_html.value
 
 
 def test_authenticated_chat_404_propagates_401_from_sidebar_refresh(monkeypatch):
@@ -326,8 +341,7 @@ def test_authenticated_chat_404_propagates_401_from_sidebar_refresh(monkeypatch)
     assert res[0].visible is True  # auth_gate visible
     assert "expired" in res[1].value.lower()
     assert res[2].visible is False  # chat_area hidden
-    assert res[4].visible is False  # delete hidden
-    assert res[11].visible is False  # threads hidden
+    assert res[10].visible is False  # threads hidden
 
 
 def test_authenticated_chat_success_propagates_401_from_sidebar_refresh(monkeypatch):
@@ -378,5 +392,4 @@ def test_authenticated_chat_success_propagates_401_from_sidebar_refresh(monkeypa
     assert res[0].visible is True  # auth_gate visible
     assert "expired" in res[1].value.lower()
     assert res[2].visible is False  # chat_area hidden
-    assert res[4].visible is False  # delete hidden
-    assert res[11].visible is False  # threads hidden
+    assert res[10].visible is False  # threads hidden

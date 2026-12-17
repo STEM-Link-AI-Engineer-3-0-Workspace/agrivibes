@@ -91,14 +91,13 @@ def _signed_out_updates(
         gr.Markdown(page.sign_in_prompt(expired=expired, message=message)),  # auth_prompt
         gr.Column(visible=False),  # chat_area
         gr.Button(visible=False),  # new
-        gr.Button(visible=False),  # delete
         gr.Button(visible=False),  # sign_out
         gr.Markdown(page.signed_out_farmer()),  # farmer_badge
         [],  # chat
         None,  # thread_id
         [],  # turns
         page.header(None, None, None),  # top
-        gr.Radio(choices=[], value=None, visible=False),  # threads
+        gr.HTML(value="", visible=False),  # threads
     )
 
 
@@ -119,7 +118,7 @@ def load_authenticated_page(request: gr.Request):
         return _signed_out_updates(expired=had_cookie)
 
     try:
-        alert, chat_msgs, tid, loaded_turns, top_hdr, threads_radio = conversations.on_load(
+        alert, chat_msgs, tid, loaded_turns, top_hdr, threads_html = conversations.on_load(
             request,
             raise_on_unauthenticated=True,
         )
@@ -132,14 +131,13 @@ def load_authenticated_page(request: gr.Request):
         gr.Markdown(page.sign_in_prompt()),  # auth_prompt
         gr.Column(visible=True),  # chat_area
         gr.Button(visible=True),  # new
-        gr.Button(visible=settings.BACKEND_MODE != "lesson2"),  # delete
         gr.Button(visible=True),  # sign_out
-        gr.Markdown(page.authenticated_farmer(session.user_id)),  # farmer_badge
+        gr.Markdown(page.authenticated_farmer(session.email)),  # farmer_badge
         chat_msgs,
         tid,
         loaded_turns,
         top_hdr,
-        threads_radio,
+        threads_html,
     )
 
 
@@ -151,7 +149,7 @@ def answer_authenticated(
 ):
     """Authenticated chat handler: forwards per-request cookie and returns to login on 401."""
     try:
-        chat_msgs, tid, new_turns, top_hdr, threads_radio = chat_handlers.answer(
+        chat_msgs, tid, new_turns, top_hdr, threads_html = chat_handlers.answer(
             question,
             thread_id,
             turns,
@@ -162,12 +160,12 @@ def answer_authenticated(
         return _signed_out_updates(expired=True)[1:]
 
     return (
-        *(gr.skip(),) * 7,
+        *(gr.skip(),) * 6,
         chat_msgs,
         tid,
         new_turns,
         top_hdr,
-        threads_radio,
+        threads_html,
     )
 
 
@@ -178,7 +176,7 @@ def fresh_authenticated(request: gr.Request | None = None):
     except AuthenticationRequired:
         return _signed_out_updates(expired=True)[1:]
 
-    return (*(gr.skip(),) * 7, *result)
+    return (*(gr.skip(),) * 6, *result)
 
 
 def open_thread_authenticated(thread_id: str | None, request: gr.Request | None = None):
@@ -192,21 +190,26 @@ def open_thread_authenticated(thread_id: str | None, request: gr.Request | None 
     except AuthenticationRequired:
         return _signed_out_updates(expired=True)[1:]
 
-    return (*(gr.skip(),) * 7, *result)
+    return (*(gr.skip(),) * 6, *result)
 
 
-def delete_thread_authenticated(thread_id: str | None, request: gr.Request | None = None):
+def delete_thread_authenticated(
+    thread_id: str | None,
+    active_thread_id: str | None = None,
+    request: gr.Request | None = None,
+):
     """Authenticated thread-delete handler: forwards cookie/origin and returns to login on 401."""
     try:
         result = conversations.delete_thread(
             thread_id,
+            active_thread_id=active_thread_id,
             request=request,
             raise_on_unauthenticated=True,
         )
     except AuthenticationRequired:
         return _signed_out_updates(expired=True)[1:]
 
-    return (*(gr.skip(),) * 7, *result)
+    return (*(gr.skip(),) * 6, *result)
 
 
 def logout(request: gr.Request | None = None):
@@ -224,9 +227,9 @@ def logout(request: gr.Request | None = None):
         pass
     except AccessForbidden:
         gr.Warning("Sign out could not be verified for this request origin.")
-        return (gr.skip(),) * 13
+        return (gr.skip(),) * 12
     except BackendUnavailable as error:
         gr.Warning(str(error))
-        return (gr.skip(),) * 13
+        return (gr.skip(),) * 12
 
     return _signed_out_updates(message="You have been signed out.")

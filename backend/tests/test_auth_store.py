@@ -69,10 +69,12 @@ def test_setup_executes_unqualified_idempotent_ddl_and_partial_indexes():
     asyncio.run(store.setup())
 
     queries = [q for q, _ in pool.conn.executed]
-    assert len(queries) == 16
+    assert len(queries) == 17
     joined = "\n".join(queries)
     assert "CREATE TABLE IF NOT EXISTS auth_transactions" in joined
     assert "CREATE TABLE IF NOT EXISTS auth_sessions" in joined
+    assert "ALTER TABLE auth_sessions" in joined
+    assert "ADD COLUMN IF NOT EXISTS email" in joined
     assert "CREATE TABLE IF NOT EXISTS chat_threads" in joined
     assert "ALTER TABLE chat_threads" in joined
     assert "ADD COLUMN IF NOT EXISTS title" in joined
@@ -247,18 +249,19 @@ def test_session_create_lookup_and_idempotent_revoke():
 
     def handler(query: str, params: tuple[Any, ...]):
         if "INSERT INTO auth_sessions" in query:
-            session_id, token_hash, user_id, max_age = params
+            session_id, token_hash, user_id, email, max_age = params
             row = {
                 "session_id": session_id,
                 "token_hash": token_hash,
                 "user_id": user_id,
+                "email": email,
                 "created_at": now,
                 "expires_at": now + timedelta(seconds=max_age),
                 "revoked": False,
             }
             rows_by_hash[token_hash] = row
             return _FakeCursor(row)
-        if "SELECT session_id, user_id, created_at, expires_at" in query:
+        if "SELECT session_id, user_id, email, created_at, expires_at" in query:
             (token_hash,) = params
             row = rows_by_hash.get(token_hash)
             if row is None or row["revoked"]:
@@ -276,11 +279,20 @@ def test_session_create_lookup_and_idempotent_revoke():
     pool = _FakePool(handler)
     store = PostgresAuthStore(pool, _make_cipher())
 
-    created = asyncio.run(store.create_session(user_id="cognito-sub-farmer-1", max_age_seconds=3600))
+    created = asyncio.run(
+        store.create_session(user_id="cognito-sub-farmer-1", email="  farmer@example.com ", max_age_seconds=3600)
+    )
     assert isinstance(created, CreatedAuthSession)
     assert created.session.user_id == "cognito-sub-farmer-1"
+    assert created.session.email == "farmer@example.com"
     assert len(created.raw_token) >= 32
     assert created.raw_token not in repr(created)
+
+    # Blank email normalizes to None without affecting user_id.
+    created_no_email = asyncio.run(
+        store.create_session(user_id="cognito-sub-farmer-2", email="   ", max_age_seconds=3600)
+    )
+    assert created_no_email.session.email is None
 
     # Raw token is never stored; only its SHA-256 hash is stored.
     assert created.raw_token not in rows_by_hash

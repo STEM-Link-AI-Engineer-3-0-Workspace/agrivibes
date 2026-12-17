@@ -1,5 +1,6 @@
 """The text around the chat: the header, the greeting, the farmer, the offline alert, the thread list."""
 
+import html
 import re
 
 from api.models import ThreadSummary
@@ -31,9 +32,12 @@ def farmer(name: str, farmer_id: str) -> str:
     return f"**{escape_markdown(name)}**  \n`{farmer_id}`"
 
 
-def authenticated_farmer(user_id: str) -> str:
-    """Verified farmer identity shown in the sidebar when AUTH_ENABLED=true."""
-    return f"**Signed in**  \n`{escape_markdown(user_id)}`"
+def authenticated_farmer(email: str | None) -> str:
+    """Verified farmer email shown in the sidebar when AUTH_ENABLED=true (never internal user_id)."""
+    cleaned = email.strip() if isinstance(email, str) else ""
+    if not cleaned:
+        return "**Signed in**"
+    return f"**Signed in**  \n{escape_markdown(cleaned)}"
 
 
 def signed_out_farmer() -> str:
@@ -77,6 +81,59 @@ def offline_alert(api: str) -> str:
 def thread_choices(threads: list[ThreadSummary]) -> list[tuple[str, str]]:
     """The conversation list as (title, thread_id) pairs, most recent first."""
     return [(thread.title, thread.thread_id) for thread in threads]
+
+
+_TRASH_ICON_SVG = (
+    '<svg class="app-thread-delete-icon" viewBox="0 0 24 24" width="14" height="14" '
+    'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+    'stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M3 6h18"/>'
+    '<path d="M8 6V4h8v2"/>'
+    '<path d="M19 6l-1 14H6L5 6"/>'
+    '<path d="M10 11v6"/>'
+    '<path d="M14 11v6"/>'
+    "</svg>"
+)
+
+
+def thread_list_html(threads: list[ThreadSummary], selected: str | None = None) -> str:
+    """Render the ChatGPT-style conversation history sidebar with per-item three-dot menus."""
+    if not threads:
+        return (
+            '<div class="app-thread-list" role="navigation" aria-label="Conversations">'
+            '<div class="app-thread-heading">Conversations</div>'
+            '<div class="app-thread-empty">No conversations yet</div>'
+            "</div>"
+        )
+
+    rows: list[str] = [
+        '<div class="app-thread-list" role="navigation" aria-label="Conversations">',
+        '<div class="app-thread-heading">Conversations</div>',
+    ]
+    for thread in threads:
+        escaped_id = html.escape(thread.thread_id, quote=True)
+        escaped_title = html.escape(thread.title or "New conversation", quote=True)
+        is_active = selected is not None and thread.thread_id == selected
+        item_cls = "app-thread-item is-active" if is_active else "app-thread-item"
+        aria_current = ' aria-current="true"' if is_active else ""
+        rows.append(
+            f'<div class="{item_cls}" data-thread-id="{escaped_id}"{aria_current}>'
+            f'<button type="button" class="app-thread-open" data-action="open" '
+            f'data-thread-id="{escaped_id}" title="{escaped_title}">{escaped_title}</button>'
+            f'<div class="app-thread-menu-wrap">'
+            f'<button type="button" class="app-thread-menu-btn" data-action="menu" '
+            f'data-thread-id="{escaped_id}" aria-haspopup="menu" aria-expanded="false" '
+            f'aria-label="Conversation options for {escaped_title}" title="Options">&#8942;</button>'
+            f'<div class="app-thread-dropdown" role="menu" data-menu-for="{escaped_id}">'
+            f'<button type="button" class="app-thread-delete" role="menuitem" data-action="delete" '
+            f'data-thread-id="{escaped_id}" aria-label="Delete {escaped_title}">'
+            f'{_TRASH_ICON_SVG}<span>Delete</span></button>'
+            f"</div>"
+            f"</div>"
+            "</div>"
+        )
+    rows.append("</div>")
+    return "".join(rows)
 
 
 def escape_markdown(text: str) -> str:
