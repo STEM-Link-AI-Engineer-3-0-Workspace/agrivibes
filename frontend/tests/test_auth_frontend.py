@@ -372,11 +372,39 @@ def test_compose_wires_frontend_auth_env_vars_safely():
     compose_path = Path(__file__).resolve().parents[2] / "compose.yaml"
     text = compose_path.read_text(encoding="utf-8")
     frontend_section = text.split("  frontend:", 1)[1]
+    assert "AGRIVIBE_BACKEND_MODE: ${AGRIVIBE_BACKEND_MODE:-fullstack}" in frontend_section
+    assert "AGRIVIBE_BACKEND_MODE: lesson2" not in frontend_section
     assert "AUTH_ENABLED: ${AUTH_ENABLED:-false}" in frontend_section
     assert "AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-agrivibe_session}" in frontend_section
     assert "AGRIVIBE_PUBLIC_API: ${AGRIVIBE_PUBLIC_API:-${AUTH_PUBLIC_ORIGIN:-}}" in frontend_section
     assert "http://localhost:8000" not in frontend_section
     assert "AGRIVIBE_PUBLIC_API: http://backend" not in frontend_section
+
+
+def test_frontend_dockerfile_and_settings_default_to_fullstack_with_lesson2_override(monkeypatch):
+    import importlib
+    from pathlib import Path
+
+    dockerfile_path = Path(__file__).resolve().parents[1] / "Dockerfile"
+    dockerfile_text = dockerfile_path.read_text(encoding="utf-8")
+    assert "AGRIVIBE_BACKEND_MODE=fullstack" in dockerfile_text
+    assert "AGRIVIBE_BACKEND_MODE=lesson2" not in dockerfile_text
+
+    # Unset AGRIVIBE_BACKEND_MODE defaults to fullstack.
+    monkeypatch.delenv("AGRIVIBE_BACKEND_MODE", raising=False)
+    monkeypatch.setenv("AUTH_ENABLED", "false")
+    importlib.reload(settings)
+    assert settings.BACKEND_MODE == "fullstack"
+
+    # Explicit lesson2 override remains supported for backward compatibility.
+    monkeypatch.setenv("AGRIVIBE_BACKEND_MODE", "lesson2")
+    importlib.reload(settings)
+    assert settings.BACKEND_MODE == "lesson2"
+
+    # Restore fullstack default after test.
+    monkeypatch.delenv("AGRIVIBE_BACKEND_MODE", raising=False)
+    importlib.reload(settings)
+    assert settings.BACKEND_MODE == "fullstack"
 
 
 # --- Phase 4.4.4.2: Authenticated thread management (list, open, switch, new, delete, expiry, refresh) ---

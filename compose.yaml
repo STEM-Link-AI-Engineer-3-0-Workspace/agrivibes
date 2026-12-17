@@ -43,7 +43,7 @@ services:
     build: ./frontend
     environment:
       AGRIVIBE_API: http://backend:8000
-      AGRIVIBE_BACKEND_MODE: lesson2
+      AGRIVIBE_BACKEND_MODE: ${AGRIVIBE_BACKEND_MODE:-fullstack}
       AGRIVIBE_TIMEOUT: "180"
       AUTH_ENABLED: ${AUTH_ENABLED:-false}
       AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-agrivibe_session}
