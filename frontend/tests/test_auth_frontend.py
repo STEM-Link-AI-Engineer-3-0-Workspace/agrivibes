@@ -16,7 +16,6 @@ from api import client
 from api.client import AgriVibeClient
 from contracts import page
 from handlers import auth as auth_handlers
-from handlers import chat as chat_handlers
 
 
 def _fake_request(
@@ -737,8 +736,8 @@ def test_sidebar_init_js_handles_three_dot_menu_outside_click_propagation_and_de
 
 
 def test_chat_scrollbar_hidden_without_disabling_scrolling():
-    from pathlib import Path
     import re
+    from pathlib import Path
 
     css = (Path(__file__).resolve().parents[1] / "theme" / "style.css").read_text(encoding="utf-8")
 

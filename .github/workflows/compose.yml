@@ -13,6 +13,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-build-dummy-password
     steps:
       - uses: actions/checkout@v7
       - run: cp .env.example .env

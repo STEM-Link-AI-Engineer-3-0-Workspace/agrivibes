@@ -10,7 +10,7 @@ Security invariants:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 
 import gradio as gr
 
@@ -42,7 +42,7 @@ def extract_session_cookie(request: gr.Request | None, cookie_name: str | None =
             parsed: SimpleCookie = SimpleCookie()
             try:
                 parsed.load(raw_header)
-            except Exception:
+            except (CookieError, ValueError, TypeError):
                 return None
             morsel = parsed.get(target)
             if morsel is not None and morsel.value.strip():
