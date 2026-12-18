@@ -21,6 +21,20 @@ defaults:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: agrivibe_test
+          POSTGRES_USER: agrivibe
+          POSTGRES_PASSWORD: agrivibe_ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U agrivibe -d agrivibe_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
@@ -34,7 +48,11 @@ jobs:
             echo "::error::Something that looks like an API key is committed."; exit 1
           fi
       - name: Tests
-        run: uv run pytest -q
+        run: uv run pytest -q -m "not postgres"
+      - name: PostgreSQL integration tests
+        env:
+          TEST_DATABASE_URL: postgresql://agrivibe:agrivibe_ci_test_password@127.0.0.1:5432/agrivibe_test
+        run: uv run pytest -q -m postgres
 
   eval-gate:
     needs: checks

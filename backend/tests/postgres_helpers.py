@@ -86,7 +86,7 @@ def _strip_search_path_options(raw_options: str) -> list[str]:
         if token == "-c" and i + 1 < len(tokens) and tokens[i + 1].startswith("search_path="):
             i += 2
             continue
-        if token.startswith("-csearch_path=") or token.startswith("--search_path="):
+        if token.startswith(("-csearch_path=", "--search_path=")):
             i += 1
             continue
         kept.append(token)

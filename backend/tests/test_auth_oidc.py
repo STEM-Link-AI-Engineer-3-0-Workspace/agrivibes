@@ -13,8 +13,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from agrivibe.auth.cognito import (
-    CognitoJWKSError,
     CognitoJWKSClient,
+    CognitoJWKSError,
     CognitoTokenExchangeError,
     CognitoTokenVerificationError,
     build_authorize_url,

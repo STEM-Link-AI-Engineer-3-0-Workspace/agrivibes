@@ -401,7 +401,6 @@ def test_lifespan_fails_when_auth_enabled_without_database_pool(monkeypatch):
     async def unexpected_fieldsat(url: str):
         nonlocal fieldsat_called
         fieldsat_called = True
-        return None
 
     fake_settings = SimpleNamespace(
         database_url=None,
@@ -441,7 +440,6 @@ def test_lifespan_cleans_up_state_and_pool_when_auth_store_setup_fails(monkeypat
     async def unexpected_fieldsat(url: str):
         nonlocal fieldsat_called
         fieldsat_called = True
-        return None
 
     monkeypatch.setattr(main, "get_settings", lambda: _auth_enabled_settings())
     monkeypatch.setattr(main, "database_resources", fake_db_resources)
@@ -492,7 +490,6 @@ def test_lifespan_closes_auth_http_client_and_pool_when_jwks_init_fails(monkeypa
     async def unexpected_fieldsat(url: str):
         nonlocal fieldsat_called
         fieldsat_called = True
-        return None
 
     monkeypatch.setattr(main, "get_settings", lambda: _auth_enabled_settings())
     monkeypatch.setattr(main, "database_resources", fake_db_resources)

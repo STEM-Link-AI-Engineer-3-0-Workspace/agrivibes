@@ -20,7 +20,7 @@ from agrivibe.auth.crypto import AuthSecretCipher
 from agrivibe.auth.store import AuthCleanupResult, AuthStoreError, PostgresAuthStore
 from agrivibe.config import Settings
 from tests.fakes import load_fake_fieldsat
-from tests.test_database_lifecycle import FakeLangGraphBackend, FakePool, TEST_DB_URL
+from tests.test_database_lifecycle import TEST_DB_URL, FakeLangGraphBackend, FakePool
 
 _TEST_ENC_KEY = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii")
 

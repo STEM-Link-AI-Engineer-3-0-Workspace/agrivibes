@@ -7,8 +7,8 @@ confidential clients with a client secret), and asynchronous JWKS/ID-token verif
 
 from agrivibe.auth.cognito import (
     CognitoAuthError,
-    CognitoJWKSError,
     CognitoJWKSClient,
+    CognitoJWKSError,
     CognitoTokenExchangeError,
     CognitoTokenVerificationError,
     TokenExchangeResult,
@@ -59,8 +59,8 @@ __all__ = [
     "AuthStoreError",
     "ChatThreadRecord",
     "CognitoAuthError",
-    "CognitoJWKSError",
     "CognitoJWKSClient",
+    "CognitoJWKSError",
     "CognitoTokenExchangeError",
     "CognitoTokenVerificationError",
     "ConsumedOAuthTransaction",

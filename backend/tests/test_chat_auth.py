@@ -25,7 +25,8 @@ from agrivibe.agents.fieldoracle import build_fieldoracle_agent
 from agrivibe.agents.orchestrator import build_orchestrator
 from agrivibe.agents.orchestrator.memory import FarmerContext
 from agrivibe.agents.weather import build_weather_agent
-from agrivibe.api.chat import _sync_thread_metadata, router as chat_router
+from agrivibe.api.chat import _sync_thread_metadata
+from agrivibe.api.chat import router as chat_router
 from agrivibe.auth.crypto import AuthSecretCipher
 from agrivibe.auth.pkce import hash_token
 from agrivibe.auth.store import AuthSession, AuthStoreError, PostgresAuthStore
@@ -148,7 +149,6 @@ class _FakeAuthStore:
                 "turn_count": turn_count,
             }
         )
-        return None
 
 
 def _build_app(

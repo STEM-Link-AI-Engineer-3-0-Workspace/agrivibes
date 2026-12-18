@@ -45,7 +45,8 @@ class OAuthCallbackRedactionFilter(logging.Filter):
     """Logging filter that strips query parameters from `/auth/callback?...` and `/auth/callback/?...`."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
+        # Never break logging if a third-party library emits an unexpected record shape.
+        with suppress(Exception):
             if isinstance(record.msg, str) and "/auth/callback" in record.msg and "?" in record.msg:
                 record.msg = redact_oauth_callback_text(record.msg)
             if isinstance(record.args, tuple):
@@ -64,9 +65,6 @@ class OAuthCallbackRedactionFilter(logging.Filter):
                     )
                     for k, v in record.args.items()
                 }
-        except Exception:
-            # Never break logging if a third-party library emits an unexpected record shape.
-            pass
         return True
 
 
@@ -131,7 +129,7 @@ async def reconcile_abandoned_deleting_threads(
                 )
                 if deleted:
                     reconciled += 1
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - preserve tombstone and continue reconciling remaining threads
                 logger.warning(
                     "Abandoned thread reconciliation failed (%s); tombstone preserved for retry.",
                     type(error).__name__,
@@ -168,7 +166,7 @@ async def _run_auth_cleanup_loop(
                 )
         except AuthStoreError:
             logger.warning("Periodic authentication cleanup failed; will retry on next interval.")
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - periodic cleanup loop must stay alive across transient errors
             logger.warning(
                 "Periodic authentication cleanup encountered unexpected %s; will retry on next interval.",
                 type(error).__name__,
@@ -190,7 +188,7 @@ async def _run_auth_cleanup_loop(
                     )
             except AuthStoreError:
                 logger.warning("Periodic abandoned-thread reconciliation failed; will retry on next interval.")
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - periodic reconciliation must stay alive across transient errors
                 logger.warning(
                     "Periodic abandoned-thread reconciliation encountered unexpected %s; will retry on next interval.",
                     type(error).__name__,
@@ -204,7 +202,7 @@ async def _stop_background_task(task: asyncio.Task[None], state: object, attr_na
             task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - shutdown cleanup must complete before closing DB pools
         logger.warning(
             "Background task %s ended with unexpected %s during shutdown.",
             attr_name,

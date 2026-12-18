@@ -202,13 +202,16 @@ def test_delete_memory_returns_503_when_store_unavailable_or_postgres_fails():
         PoolTimeout("pool exhausted secret-pw"),
     ):
         class _FailingStore:
+            def __init__(self, error: Exception) -> None:
+                self._error = error
+
             async def asearch(self, prefix, *, limit=100):
-                raise err
+                raise self._error
 
             async def adelete(self, ns, key):
-                raise err
+                raise self._error
 
-        app_fail = _build_app(auth_enabled=False, store=_FailingStore())
+        app_fail = _build_app(auth_enabled=False, store=_FailingStore(err))
         res_fail = TestClient(app_fail).delete("/memory/farmer-001")
         assert res_fail.status_code == 503
         assert res_fail.json() == {"detail": "Memory storage is unavailable."}

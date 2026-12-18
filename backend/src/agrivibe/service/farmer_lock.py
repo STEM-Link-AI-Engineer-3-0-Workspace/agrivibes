@@ -60,11 +60,13 @@ class PoolLockBudget:
             raise ValueError("min_reserved_query_connections must be a positive integer.")
 
         pool_max_size = getattr(pool, "max_size", None)
-        if not isinstance(pool_max_size, int) or isinstance(pool_max_size, bool):
-            raise ValueError("PostgreSQL pool must expose an integer max_size for combined lock budgeting.")
-        if pool_max_size < MIN_COMBINED_LOCK_POOL_SIZE:
+        if (
+            not isinstance(pool_max_size, int)
+            or isinstance(pool_max_size, bool)
+            or pool_max_size < MIN_COMBINED_LOCK_POOL_SIZE
+        ):
             raise ValueError(
-                f"PostgreSQL pool max_size must be at least {MIN_COMBINED_LOCK_POOL_SIZE} to support "
+                f"PostgreSQL pool max_size must be an integer of at least {MIN_COMBINED_LOCK_POOL_SIZE} to support "
                 "combined thread locks, farmer locks, and Store/checkpointer queries."
             )
 
@@ -120,7 +122,7 @@ class FarmerLock(Protocol):
 
 def farmer_advisory_lock_key(user_id: str) -> int:
     """Derive a deterministic signed 64-bit PostgreSQL advisory lock key for a farmer."""
-    digest = hashlib.sha256(f"agrivibe:farmer_memory:{user_id}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"agrivibe:farmer_memory:{user_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
 
 

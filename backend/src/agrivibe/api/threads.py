@@ -11,7 +11,7 @@ from typing import Annotated, Any
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from psycopg_pool import PoolTimeout
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from agrivibe.api.auth import _require_auth_enabled, _validate_trusted_origin
 from agrivibe.auth.store import AuthSession, AuthStoreError, PostgresAuthStore
@@ -93,7 +93,7 @@ def _sanitize_sources(raw_sources: Any) -> list[ThreadSource]:
             continue
         try:
             out.append(ThreadSource.model_validate(item))
-        except Exception:
+        except ValidationError:
             continue
     return out
 
@@ -281,7 +281,7 @@ async def delete_thread(
         if checkpointer is not None:
             try:
                 await checkpointer.adelete_thread(cleaned_id)
-            except (psycopg.Error, PoolTimeout, TimeoutError, Exception) as error:
+            except Exception as error:  # noqa: BLE001 - preserve tombstone and return 503 on any checkpointer failure
                 logger.warning(
                     "Failed to delete conversation checkpoints (%s); tombstone preserved for retry.",
                     type(error).__name__,

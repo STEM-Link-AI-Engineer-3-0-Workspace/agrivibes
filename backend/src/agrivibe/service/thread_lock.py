@@ -51,7 +51,7 @@ def thread_advisory_lock_key(thread_id: str) -> int:
     """
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise ValueError("thread_id must be a non-empty string.")
-    digest = hashlib.sha256(f"agrivibe:chat_thread:{thread_id}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"agrivibe:chat_thread:{thread_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
@@ -114,7 +114,7 @@ async def _release_advisory_lock_safely(
         with suppress(Exception):
             await conn.close()
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - close connection on any unlock failure to avoid leaking a locked session
         with suppress(Exception):
             await conn.close()
         return

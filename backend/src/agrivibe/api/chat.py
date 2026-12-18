@@ -68,7 +68,7 @@ async def _sync_thread_metadata(
 
     try:
         cp_tuple = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}})
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - best-effort metadata sync must not fail chat
         logger.warning("Failed to retrieve checkpoint for conversation metadata (%s).", type(error).__name__)
         return
 
@@ -78,7 +78,7 @@ async def _sync_thread_metadata(
 
     try:
         turns = reconstruct_turns_from_checkpoint(cp_tuple)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - best-effort metadata sync must not fail chat
         logger.warning("Failed to reconstruct checkpoint turns for metadata (%s).", type(error).__name__)
         return
 
@@ -101,7 +101,7 @@ async def _sync_thread_metadata(
             first_message=earliest_message,
             turn_count=completed_turns,
         )
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - best-effort metadata sync must not fail chat
         logger.warning("Failed to persist conversation metadata (%s).", type(error).__name__)
 
 

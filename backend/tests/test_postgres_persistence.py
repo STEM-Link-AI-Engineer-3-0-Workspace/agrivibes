@@ -21,18 +21,12 @@ from agrivibe.config import Settings
 from agrivibe.db.postgres import database_resources
 from agrivibe.service.chatting import ChatService
 from tests.fakes import FakeVectorStore, ScriptedChatModel, load_fake_fieldsat
+from tests.postgres_helpers import extract_test_schema as _extract_test_schema
 from tests.postgres_helpers import (
-    ALLOWED_TEST_DB_HOSTS,
-    ALLOWED_TEST_DB_SCHEMES,
-    REQUIRED_TEST_DB_NAME,
-    TEST_SCHEMA_PATTERN,
-    _strip_search_path_options,
-    extract_test_schema as _extract_test_schema,
     validate_test_database_url,
     validate_test_schema_name,
     with_search_path,
 )
-
 
 # --- Offline unit tests (no PostgreSQL server required) ---
 
@@ -635,24 +629,23 @@ def test_migrations_created_in_test_schema_not_public(postgres_schema_url):
     }
 
     async def run():
-        async with database_resources(postgres_schema_url) as (pool, _store, _checkpointer):
-            async with pool.connection() as conn:
-                schema_cur = await conn.execute(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = %s",
-                    (schema,),
-                )
-                schema_tables = {row["table_name"] for row in await schema_cur.fetchall()}
+        async with database_resources(postgres_schema_url) as (pool, _store, _checkpointer), pool.connection() as conn:
+            schema_cur = await conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = %s",
+                (schema,),
+            )
+            schema_tables = {row["table_name"] for row in await schema_cur.fetchall()}
 
-                public_cur = await conn.execute(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
-                )
-                public_tables = {row["table_name"] for row in await public_cur.fetchall()}
+            public_cur = await conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+            )
+            public_tables = {row["table_name"] for row in await public_cur.fetchall()}
 
-                idx_cur = await conn.execute(
-                    "SELECT indexname FROM pg_indexes WHERE schemaname = %s",
-                    (schema,),
-                )
-                schema_indexes = {row["indexname"] for row in await idx_cur.fetchall()}
+            idx_cur = await conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                (schema,),
+            )
+            schema_indexes = {row["indexname"] for row in await idx_cur.fetchall()}
 
         assert expected_tables.issubset(schema_tables)
         assert "store_prefix_idx" in schema_indexes

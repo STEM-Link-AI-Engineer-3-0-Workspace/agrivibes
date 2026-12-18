@@ -12,7 +12,6 @@ from uuid import uuid4
 
 import httpx
 import jwt
-import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -418,7 +417,7 @@ def test_callback_rejects_missing_or_mismatched_state_and_missing_or_invalid_tx_
     assert store is not None
     client = TestClient(app)
 
-    state, _nonce, _tx_cookie = _start_login(client, settings)
+    _state, _nonce, _tx_cookie = _start_login(client, settings)
 
     # Missing state
     r1 = client.get("/auth/callback?code=c1", follow_redirects=False)

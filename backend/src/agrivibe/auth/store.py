@@ -457,15 +457,13 @@ def _require_non_negative_seconds(value: int, label: str) -> int:
 
 
 def _require_positive_timeout(value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("timeout must be a finite positive number.")
     try:
-        timeout_float = float(value)
+        is_invalid = isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
     except OverflowError:
-        raise ValueError("timeout must be a finite positive number.") from None
-    if not math.isfinite(timeout_float) or timeout_float <= 0:
+        is_invalid = True
+    if is_invalid:
         raise ValueError("timeout must be a finite positive number.")
-    return timeout_float
+    return float(value)
 
 
 def _validate_user_id(user_id: str) -> str:
@@ -492,7 +490,7 @@ class PostgresAuthStore:
         if pool is None:
             raise ValueError("PostgreSQL connection pool is required.")
         if not isinstance(cipher, AuthSecretCipher):
-            raise ValueError("AuthSecretCipher instance is required.")
+            raise TypeError("AuthSecretCipher instance is required.")
         validated_timeout = _require_positive_timeout(timeout)
         self._pool = pool
         self._cipher = cipher
@@ -537,7 +535,7 @@ class PostgresAuthStore:
                 nonce,
                 aad=transaction_aad(transaction_id, "nonce", state_hash),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - sanitize any crypto backend error to avoid leaking key/plaintext material
             raise AuthStoreError("Failed to encrypt OAuth transaction secrets.") from None
 
         if enc_verifier.key_id != enc_nonce.key_id:
