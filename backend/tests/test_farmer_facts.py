@@ -22,7 +22,6 @@ from agrivibe.agents.orchestrator.memory import (
     validate_evidenced_facts,
 )
 
-
 # --- latest_human_text() ---
 
 
@@ -415,3 +414,16 @@ def test_build_and_format_memory_update_return_empty_when_unchanged_or_unrecogni
     assert format_memory_update_acknowledgement({"added": {"unknown_key": "x"}, "updated": {}}) == ""
     assert format_memory_update_note(None) == ""
     assert format_memory_update_note({"added": {"unknown_key": "x"}, "updated": {}}) == ""
+
+
+def test_format_saved_farm_facts_distinguishes_missing_memory_from_retrievable_field_metadata():
+    # Empty saved memory produces no prompt block (preserves farmer-isolation behavior).
+    assert format_saved_farm_facts({}) == ""
+    assert format_saved_farm_facts(None) == ""
+
+    # When only field_id is saved, the memory block forbids guessing missing facts
+    # while allowing FieldSat metadata lookup via list_fields.
+    block = format_saved_farm_facts({"field_id": "SL-PADDY-MINNERIYA"})
+    assert "- field_id: SL-PADDY-MINNERIYA" in block
+    assert "Do not guess missing facts" in block
+    assert "list_fields" in block

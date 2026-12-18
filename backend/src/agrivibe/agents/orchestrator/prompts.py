@@ -14,6 +14,12 @@ one they mean. Then call save_requirements \
 with the field, crop, problem and time frame, and call it again when any of them changes. The \
 specialists read the requirements from there, so a task only needs to say what you want.
 
+Personal saved farm memory is separate from the global FieldSat field catalogue (list_fields). \
+If the farmer asks what you remember or have saved about them, answer only from the saved farm \
+facts in your system prompt. If none are present, clearly say you have no saved field, crop, \
+variety, or sowing date for them yet. Do not call list_fields or present any catalogue field as \
+their saved personal field.
+
 Pick specialists by the question:
 - Knowledge, such as "What is the urea rate for Bg 352?": ask_knowledge_agent only.
 - The state of a field, such as "Is my Minneriya field stressed?": ask_farm_context_agent and ask_weather_agent.

@@ -37,18 +37,51 @@ class Runner:
         self.service, self.judge, self.settings, self.langfuse = service, judge, settings, langfuse
 
     async def answer(self, item: Item, tag: str) -> dict:
-        """Runs one golden question through AgriVibe. Traced into the current experiment item when on Langfuse."""
+        """Runs optional setup turns and the evaluated golden turn through AgriVibe."""
         service = self.service
         if self.langfuse is not None:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
-        reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
-        return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+
+        def resolve_user(logical_user: str) -> str:
+            if logical_user == "primary":
+                return f"eval-{item.id}-{tag}"
+            return f"eval-{item.id}-{tag}-{logical_user}"
+
+        def resolve_thread(logical_thread: str | None) -> str | None:
+            if logical_thread is None:
+                return None
+            return f"eval-{item.id}-{tag}-thread-{logical_thread}"
+
+        for turn in item.setup_turns:
+            await service.chat(
+                turn.input,
+                user_id=resolve_user(turn.user),
+                thread_id=resolve_thread(turn.thread),
+            )
+
+        target_user_id = resolve_user(item.user)
+        reply = await service.chat(
+            item.input,
+            user_id=target_user_id,
+            thread_id=resolve_thread(item.thread),
+        )
+
+        store = getattr(getattr(service, "orchestrator", None), "store", None)
+        saved = await store.aget(("farmers", target_user_id), "farm") if store is not None else None
+        memory = dict(saved.value) if saved is not None and isinstance(saved.value, dict) else {}
+
+        return {
+            "answer": reply.answer,
+            "tools": reply.tools_called,
+            "evidence": evidence_text(reply.findings),
+            "guardrails": reply.guardrails,
+            "memory": memory,
+        }
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"])
+        checks = deterministic_checks(item, output["answer"], output["tools"], output.get("memory"))
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
             verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
@@ -83,14 +116,24 @@ async def run_local(runner: Runner, items: list[Item], run_name: str, concurrenc
 
 async def run_langfuse(runner: Runner, items: list[Item], run_name: str, concurrency: int) -> dict:
     """One run as a Langfuse experiment run on the `agrivibe-golden` dataset."""
+    by_id = {i.id: i for i in items}
     by_question = {i.input: i for i in items}
     results: dict[str, dict] = {}
 
-    async def task(*, item, **_):
-        return await runner.answer(by_question[item.input["question"]], run_name)
+    def resolve_golden(item_id: str | None, input_payload: dict) -> Item:
+        if item_id and item_id in by_id:
+            return by_id[item_id]
+        payload_id = input_payload.get("id") if isinstance(input_payload, dict) else None
+        if isinstance(payload_id, str) and payload_id in by_id:
+            return by_id[payload_id]
+        return by_question[input_payload["question"]]
 
-    async def evaluator(*, input, output, **_):
-        golden = by_question[input["question"]]
+    async def task(*, item, **_):
+        return await runner.answer(resolve_golden(getattr(item, "id", None), item.input), run_name)
+
+    async def evaluator(*, input, output, metadata=None, **_):
+        meta_id = metadata.get("item_id") if isinstance(metadata, dict) else None
+        golden = resolve_golden(meta_id, input)
         checks = await runner.score(golden, output)
         results[golden.id] = item_result(golden, output, checks)
         scores = [Evaluation(name=name, value=1.0 if ok else 0.0, comment=reason) for name, (ok, reason) in checks.items()]
@@ -116,10 +159,20 @@ def upload_golden(langfuse, items: list[Item]) -> None:
     except Exception:  # noqa: BLE001 - first run: the dataset doesn't exist yet
         langfuse.create_dataset(name=DATASET, description="AgriVibe golden set (evals/golden.jsonl)")
     for item in items:
+        expected_output: dict = {"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not}
+        if item.expected_memory:
+            expected_output["expected_memory"] = item.expected_memory
+        if item.forbidden_memory:
+            expected_output["forbidden_memory"] = item.forbidden_memory
+        metadata: dict = {"tags": item.tags, "item_id": item.id}
+        if item.setup_turns:
+            metadata["setup_turns"] = [t.model_dump() for t in item.setup_turns]
         langfuse.create_dataset_item(
-            dataset_name=DATASET, id=item.id, input={"question": item.input},
-            expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not},
-            metadata={"tags": item.tags},
+            dataset_name=DATASET,
+            id=item.id,
+            input={"question": item.input, "id": item.id},
+            expected_output=expected_output,
+            metadata=metadata,
         )
 
 

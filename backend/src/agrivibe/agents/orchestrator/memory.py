@@ -191,10 +191,7 @@ def _evidence_matches_date(parsed: date, evidence: str) -> bool:
     # 3. Complete numeric DMY (Sri Lankan) or YMD with explicit separators
     if re.search(rf"(?<!\d)0?{day}[/-]0?{month}[/-]{year_str}(?!\d)", norm):
         return True
-    if re.search(rf"(?<!\d){year_str}[/-]0?{month}[/-]0?{day}(?!\d)", norm):
-        return True
-
-    return False
+    return bool(re.search(rf"(?<!\d){year_str}[/-]0?{month}[/-]0?{day}(?!\d)", norm))
 
 
 def validate_evidenced_facts(
@@ -298,12 +295,21 @@ def merge_farmer_facts(
 
     # Changing field_name to a different field invalidates any previous field_id unless
     # a verified new field_id was explicitly provided in the same update.
-    if (
-        "field_name" in updated
-        and "field_id" not in validation.accepted
-        and _normalize_text(updated["field_name"][0]) != _normalize_text(updated["field_name"][1])
-    ):
-        merged.pop("field_id", None)
+    if "field_id" not in validation.accepted and isinstance(merged.get("field_id"), str):
+        existing_id_tokens = set(re.findall(r"[a-z0-9]+", merged["field_id"].casefold()))
+        if (
+            "field_name" in updated
+            and _normalize_text(updated["field_name"][0]) != _normalize_text(updated["field_name"][1])
+        ):
+            merged.pop("field_id", None)
+        elif "field_name" in added:
+            new_name_tokens = {
+                tok
+                for tok in re.findall(r"[a-z0-9]+", added["field_name"].casefold())
+                if tok not in {"field", "farm", "paddy", "estate", "plot", "land", "the", "my", "in", "of"}
+            }
+            if new_name_tokens and not (new_name_tokens & existing_id_tokens):
+                merged.pop("field_id", None)
 
     return FactUpdateResult(
         merged=merged,
@@ -416,7 +422,8 @@ def format_saved_farm_facts(raw: Mapping[str, Any] | None) -> str:
         sections.append(
             "Saved farm facts:\n"
             f"{lines}\n"
-            "Use these saved facts when relevant. Do not assume missing facts."
+            "Use these saved facts when relevant. Do not guess missing facts; "
+            "if a tool such as list_fields can look up registered field details, use it rather than guessing."
         )
 
     return "\n\n".join(sections)
@@ -475,7 +482,8 @@ def format_memory_update_acknowledgement(memory_update: Mapping[str, Any] | None
         "Committed farm-memory updates for this turn:\n"
         + "\n".join(lines)
         + "\nBriefly acknowledge these saved or updated farm details. "
-        "Do not mention internal storage, extraction, or rejected items."
+        "Do not mention internal storage, extraction, or rejected items. "
+        "For updated items (old -> new), explicitly state both the previous value and the new value."
     )
 
 

@@ -77,3 +77,26 @@ def test_no_repeats_catches_a_loop(client, vector_store):
 
     assert tool_path(body).count("ask_weather_agent") == 3
     assert not no_repeats(tool_path(body))
+
+
+def test_fertiliser_question_with_saved_field_id_only_still_routes_through_specialists(client, vector_store):
+    """When only a canonical field_id is saved (no crop yet), the workflow looks up metadata and gathers evidence."""
+    use_orchestrator(vector_store, **FERTILISER_SCRIPT)
+
+    body = chat(client, f"I farm {MINNERIYA}. Should I apply fertiliser this week?")
+
+    assert tool_path(body) == EXPECTED
+    assert body["answer"].startswith("Wait. Heavy rain is expected")
+
+
+def test_fertiliser_question_with_unknown_field_asks_follow_up_and_never_fabricates_advisory(client, vector_store):
+    """When no field is known, the orchestrator asks which field without calling ask_advisory_agent."""
+    use_orchestrator(
+        vector_store,
+        orchestrator=[AIMessage(content="Which field do you mean? Please share your field name or ID.")],
+    )
+
+    body = chat(client, "Should I apply fertiliser this week?")
+
+    assert "ask_advisory_agent" not in tool_path(body)
+    assert "which field" in body["answer"].lower()

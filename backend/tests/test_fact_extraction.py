@@ -644,3 +644,92 @@ def test_non_eligible_field_update_statements_cannot_overwrite_existing_facts(ov
     merged_result = merge_farmer_facts(existing, evaluation.to_validation_result())
     assert merged_result.changed is False
     assert merged_result.merged == existing
+
+
+@pytest.mark.parametrize(
+    "message,old_overrides,new_overrides",
+    [
+        (
+            "Actually I switched my variety from BG 300 to BG 352.",
+            {"evidence": "from BG 300", "polarity": "negative", "temporal": "past", "intent": "correction"},
+            {"evidence": "to BG 352", "polarity": "positive", "temporal": "current", "intent": "correction"},
+        ),
+        (
+            "I switched from BG 300 to BG 352.",
+            {"evidence": "from BG 300", "polarity": "positive", "temporal": "past", "intent": "assertion"},
+            {"evidence": "to BG 352", "polarity": "positive", "temporal": "current", "intent": "correction"},
+        ),
+        (
+            "I no longer grow BG 300; I grow BG 352 now.",
+            {"evidence": "no longer grow BG 300", "polarity": "negative", "temporal": "past", "intent": "retraction"},
+            {"evidence": "grow BG 352 now", "polarity": "positive", "temporal": "current", "intent": "assertion"},
+        ),
+        (
+            "My current variety is BG 352, not BG 300.",
+            {"evidence": "not BG 300", "polarity": "negative", "temporal": "current", "intent": "correction"},
+            {"evidence": "BG 352", "polarity": "positive", "temporal": "current", "intent": "correction"},
+        ),
+    ],
+)
+def test_variety_replacement_wording_variations_update_memory_and_request_explicit_ack(
+    message, old_overrides, new_overrides
+):
+    from agrivibe.agents.orchestrator.memory import (
+        build_memory_update,
+        format_memory_update_acknowledgement,
+        merge_farmer_facts,
+    )
+
+    extracted = ExtractedFarmerFacts(
+        candidates=[
+            _candidate(field="variety", value="BG 300", **old_overrides),
+            _candidate(field="variety", value="BG 352", **new_overrides),
+        ]
+    )
+    evaluation = evaluate_extracted_facts(extracted, [message])
+    assert evaluation.accepted == {"variety": "BG 352"}
+    assert evaluation.rejected == {}
+
+    existing = {"field_name": "Minneriya", "variety": "BG 300", "sowing_date": "2026-10-10"}
+    merged = merge_farmer_facts(existing, evaluation.to_validation_result())
+    assert merged.merged == {"field_name": "Minneriya", "variety": "BG 352", "sowing_date": "2026-10-10"}
+    assert merged.updated == {"variety": ("BG 300", "BG 352")}
+
+    ack_prompt = format_memory_update_acknowledgement(build_memory_update(merged))
+    assert "BG 300 -> BG 352" in ack_prompt
+    assert "both the previous value and the new value" in ack_prompt
+
+
+def test_adding_unrelated_field_name_clears_stale_field_id_while_matching_field_name_preserves_it():
+    from agrivibe.agents.orchestrator.memory import FactValidationResult, merge_farmer_facts
+
+    existing_id_only = {
+        "field_id": "SL-PADDY-MINNERIYA",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+
+    # Replacing field with Kala Wewa when only field_id was previously stored must clear stale field_id.
+    replaced = merge_farmer_facts(existing_id_only, FactValidationResult(accepted={"field_name": "Kala Wewa"}))
+    assert replaced.merged == {
+        "field_name": "Kala Wewa",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+    assert "field_id" not in replaced.merged
+
+    # Adding the matching human-readable name for the SAME field must preserve the valid field_id.
+    same_field = merge_farmer_facts(existing_id_only, FactValidationResult(accepted={"field_name": "Minneriya field"}))
+    assert same_field.merged == {
+        "field_id": "SL-PADDY-MINNERIYA",
+        "field_name": "Minneriya field",
+        "variety": "BG 300",
+        "sowing_date": "2026-10-10",
+    }
+
+
+def test_orchestrator_prompt_separates_personal_saved_memory_from_global_fieldsat_catalogue():
+    from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
+
+    assert "Personal saved farm memory is separate from the global FieldSat field catalogue (list_fields)." in SYSTEM_PROMPT
+    assert "Do not call list_fields or present any catalogue field as their saved personal field." in SYSTEM_PROMPT
