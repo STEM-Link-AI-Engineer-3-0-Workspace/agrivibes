@@ -24,12 +24,15 @@ from agrivibe.core.guardrails import (
     openai_moderation,
     orchestrator_guardrails,
     specialist_guardrails,
+    knowledge_guardrails,
 )
 from agrivibe.core.llm import create_chat_model
 from agrivibe.service.chatting import ChatService
 from tests.fakes import FakeVectorStore, load_fake_fieldsat
+from agrivibe.service.knowledge import KnowledgeService
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
+ATTACK_CORPUS = Path(__file__).parent.parent / "corpus_attack"
 MAX_STEPS = 10  # orchestrator tool calls in one turn
 
 
@@ -62,6 +65,9 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         vector_store = create_vector_store(settings)
     else:
         vector_store = FakeVectorStore()
+        knowledge = KnowledgeService(vector_store, settings.chunk_size, settings.chunk_overlap)
+        for pdf in sorted(ATTACK_CORPUS.glob("*.pdf")):
+            knowledge.index_pdf(pdf.name, pdf.read_bytes(), "cultivation_guide")
     guards = specialist_guardrails(settings)
     moderate = (openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
                 if settings.moderation else None)
@@ -70,7 +76,7 @@ async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
         fieldsat,
         build_weather_agent(model, fieldsat, guards),
         build_farm_context_agent(model, fieldsat, guards),
-        build_fieldoracle_agent(model, vector_store, k=settings.search_k),
+        build_fieldoracle_agent(model, vector_store, k=settings.search_k, middleware=knowledge_guardrails(settings)),
         build_advisory_agent(model, advisory_guardrails(settings)),
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
