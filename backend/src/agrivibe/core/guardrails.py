@@ -277,8 +277,8 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
     if moderate is not None:
         middleware.append(InputModeration(moderate))
     return middleware + [
-        PIIMiddleware("phone", detector=PHONE_PATTERN, strategy="redact", apply_to_input=True),
-        PIIMiddleware("nic", detector=NIC_PATTERN, strategy="redact", apply_to_input=True),
+        PIIMiddleware("phone", detector=PHONE_PATTERN, strategy="redact", apply_to_input=True, apply_to_output=True),
+        PIIMiddleware("nic", detector=NIC_PATTERN, strategy="redact", apply_to_input=True, apply_to_output=True),
         ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="end"),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="end"),
     ]
