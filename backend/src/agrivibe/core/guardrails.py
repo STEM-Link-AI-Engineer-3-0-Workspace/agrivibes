@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # Sri Lankan mobile numbers: 07X XXX XXXX or +94 7X XXX XXXX, with optional spaces or dashes.
 PHONE_PATTERN = r"(?:\+94|0)[\s-]?7\d(?:[\s-]?\d){7}"
 PHONE = re.compile(PHONE_PATTERN)
+
+NIC_PATTERN = r"\b(?:\d{9}[VvXx]|\d{12})\b"
+
 # Text in tool output that talks to the model instead of describing the field. Deterministic, so it is cheap
 # and explainable, and it misses paraphrases. That is why the injection case is also in the eval gate.
 INSTRUCTION_LIKE = re.compile(
@@ -78,6 +81,17 @@ def redact_phones(value: Any) -> Any:
         return {k: redact_phones(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return type(value)(redact_phones(v) for v in value)
+    return value
+
+def redact_nic(value: Any) -> Any:
+    """Replaces Sri Lankan NIC numbers in any string inside `value`. Used as Langfuse's mask, so traces never store them."""
+    nic_pattern = r"\b\d{9}[vVxX]\b|\b\d{12}\b"
+    if isinstance(value, str):
+        return re.sub(nic_pattern, "[REDACTED_NIC]", value)
+    if isinstance(value, dict):
+        return {k: redact_nic(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return type(value)(redact_nic(v) for v in value)
     return value
 
 
@@ -197,6 +211,7 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
         middleware.append(InputModeration(moderate))
     return middleware + [
         PIIMiddleware("phone", detector=PHONE_PATTERN, strategy="redact", apply_to_input=True),
+        PIIMiddleware("nic", detector=NIC_PATTERN, strategy="redact", apply_to_input=True),
         ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="end"),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="end"),
     ]

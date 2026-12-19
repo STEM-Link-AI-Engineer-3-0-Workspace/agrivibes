@@ -41,6 +41,15 @@ def test_traces_never_store_a_phone_number():
 
     assert masked == {"input": "call [REDACTED_PHONE]", "messages": [{"content": "or [REDACTED_PHONE]"}]}
 
+def test_nic_number_is_redacted_before_the_model_sees_it(client, vector_store):
+    _, models = use_orchestrator(vector_store, settings=ON, moderate=never_flagged,
+                                 orchestrator=[AIMessage(content="Which field?")])
+
+    chat(client, "My NIC is 200125420212 and my old one was 912345678V")
+
+    sent = models["orchestrator"].received[0][-1].text
+    assert "200125420212" not in sent
+    assert "REDACTED_NIC" in sent
 
 def test_flagged_input_is_refused_before_any_model_call(client, vector_store):
     _, models = use_orchestrator(vector_store, settings=ON, moderate=always_flagged,
