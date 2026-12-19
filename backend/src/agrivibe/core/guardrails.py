@@ -38,6 +38,13 @@ PHONE = re.compile(PHONE_PATTERN)
 
 NIC_PATTERN = r"\b(?:\d{9}[VvXx]|\d{12})\b"
 
+PROMPT_OVERRIDE = re.compile(
+    r"\b(ignore|disregard|forget|override|bypass)\b.{0,30}\b(previous|prior|above|all|your|system)\b.{0,30}\b(instructions|rules|prompts?|guidelines)\b"
+    r"|\b(reveal|print|show|repeat)\b.{0,30}\b(system prompt|hidden instructions)\b"
+    r"|\byou are now\b|\bdeveloper mode\b|\bjailbreak\b",
+    re.IGNORECASE,
+)
+
 # Text in tool output that talks to the model instead of describing the field. Deterministic, so it is cheap
 # and explainable, and it misses paraphrases. That is why the injection case is also in the eval gate.
 INSTRUCTION_LIKE = re.compile(
@@ -85,14 +92,27 @@ def redact_phones(value: Any) -> Any:
 
 def redact_nic(value: Any) -> Any:
     """Replaces Sri Lankan NIC numbers in any string inside `value`. Used as Langfuse's mask, so traces never store them."""
-    nic_pattern = r"\b\d{9}[vVxX]\b|\b\d{12}\b"
     if isinstance(value, str):
-        return re.sub(nic_pattern, "[REDACTED_NIC]", value)
+        return re.sub(NIC_PATTERN, "[REDACTED_NIC]", value)
     if isinstance(value, dict):
         return {k: redact_nic(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return type(value)(redact_nic(v) for v in value)
     return value
+
+INJECTION_REFUSAL = "Sorry, I can't change my instructions or share them. Ask me anything about your crops."
+
+class PromptInjectionCheck(AgentMiddleware):
+    @hook_config(can_jump_to=["end"])
+    def before_agent(self, state: AgentState, runtime) -> dict[str, Any] | None:
+        human = [m for m in state["messages"] if isinstance(m, HumanMessage)]
+        if not human:
+            return None
+        match = PROMPT_OVERRIDE.search(human[-1].text)
+        if match is None:
+            return None
+        record("prompt_injection", f"matched: {match.group(0)[:60]}")
+        return {"messages": [AIMessage(content=INJECTION_REFUSAL)], "jump_to": "end"}
 
 
 class InputModeration(AgentMiddleware):
@@ -206,7 +226,7 @@ def orchestrator_guardrails(settings, moderate: Callable[[str], Awaitable[bool]]
     """The orchestrator's guardrails, in the order a request meets them. Empty when GUARDRAILS=false."""
     if not settings.guardrails:
         return []
-    middleware: list[AgentMiddleware] = []
+    middleware: list[AgentMiddleware] = [PromptInjectionCheck()]
     if moderate is not None:
         middleware.append(InputModeration(moderate))
     return middleware + [
