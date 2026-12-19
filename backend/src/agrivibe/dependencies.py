@@ -25,6 +25,7 @@ from agrivibe.agents.weather.prompts import SYSTEM_PROMPT as WEATHER_PROMPT
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import (
     advisory_guardrails,
+    knowledge_guardrails,
     openai_moderation,
     orchestrator_guardrails,
     specialist_guardrails,
@@ -91,7 +92,7 @@ def get_answer_service() -> AnswerService:
         k=settings.search_k,
         checkpointer=InMemorySaver(),
         reranker=get_reranker(),
-        middleware=prompt_tracing(settings, "agrivibe-knowledge", KNOWLEDGE_PROMPT),
+        middleware=[knowledge_guardrails(settings), *prompt_tracing(settings,"agrivibe-knowledge", KNOWLEDGE_PROMPT)],
     )
     return AnswerService(rag_agent, get_tracer())
 
