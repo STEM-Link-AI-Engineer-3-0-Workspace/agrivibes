@@ -66,7 +66,7 @@ The Tamil Language Layer (case 7) was not completed. Tamil questions are underst
 
 **Live demo:** http://92.4.93.151:7860 (taken down after the viva; see the deployment guide).
 
-**Docs:** [extension design](docs/extensions.md) · [evaluation](docs/evaluation.md) ·
+**Docs:** [extension design](docs/extension.md) · [evaluation](docs/evaluation.md) ·
 [deployment guide](docs/deployment.md) · [architecture](docs/architecture.md)
 
 ## Setup
