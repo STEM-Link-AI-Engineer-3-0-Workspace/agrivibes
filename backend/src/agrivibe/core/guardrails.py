@@ -5,10 +5,12 @@ Chosen from what AgriVibe can do, not from a library's feature list:
 | Capability                     | Threat (OWASP LLM Top 10 2025) | Guardrail here                     | Kind          |
 |--------------------------------|--------------------------------|------------------------------------|---------------|
 | Free-text chat                 | LLM01 direct injection, abuse  | InputModeration                    | model-based   |
-| Farmers type phone numbers     | LLM02 sensitive info           | PIIMiddleware + Langfuse mask       | deterministic |
+| Farmers type phone/NIC numbers | LLM02 sensitive info           | PIIMiddleware + Langfuse mask       | deterministic |
 | Reads FieldSat output          | LLM01 indirect injection       | ToolOutputFence                    | deterministic |
 | Orchestrator can loop          | LLM10 unbounded consumption    | Model/ToolCallLimitMiddleware      | deterministic |
 | Gives fertiliser advice        | LLM09 misinformation           | DoseRangeCheck (+ evals)           | deterministic |
+| Free-text chat                 | LLM01 prompt override / leak   | PromptInjectionCheck (Safety Net)  | deterministic |
+| Reads FieldOracle passages     | LLM01 indirect injection       | PassageFence (Safety Net)          | deterministic |
 
 Every guardrail that fires calls `record(...)`. ChatService turns those records into Langfuse scores, so the
 trigger rate is something you can chart in production.
