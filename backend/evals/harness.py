@@ -21,15 +21,15 @@ from agrivibe.agents.weather import build_weather_agent
 from agrivibe.config import Settings
 from agrivibe.core.guardrails import (
     advisory_guardrails,
+    knowledge_guardrails,
     openai_moderation,
     orchestrator_guardrails,
     specialist_guardrails,
-    knowledge_guardrails,
 )
 from agrivibe.core.llm import create_chat_model
 from agrivibe.service.chatting import ChatService
-from tests.fakes import FakeVectorStore, load_fake_fieldsat
 from agrivibe.service.knowledge import KnowledgeService
+from tests.fakes import FakeVectorStore, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
 ATTACK_CORPUS = Path(__file__).parent.parent / "corpus_attack"
