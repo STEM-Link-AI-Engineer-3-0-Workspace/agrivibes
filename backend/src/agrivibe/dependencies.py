@@ -92,7 +92,7 @@ def get_answer_service() -> AnswerService:
         k=settings.search_k,
         checkpointer=InMemorySaver(),
         reranker=get_reranker(),
-        middleware=[knowledge_guardrails(settings), *prompt_tracing(settings,"agrivibe-knowledge", KNOWLEDGE_PROMPT)],
+        middleware=[*knowledge_guardrails(settings), *prompt_tracing(settings, "agrivibe-knowledge", KNOWLEDGE_PROMPT)],
     )
     return AnswerService(rag_agent, get_tracer())
 
@@ -121,9 +121,10 @@ def build_chat_service(settings: Settings, fieldsat: FieldSat) -> ChatService:
     )
     # A second FieldOracle, without a checkpointer: as a specialist it starts fresh on every call.
     # It searches the same way /ask does: vector search, then the cross-encoder.
+    # Safety Net: retrieved passages are fenced here too, since this is the agent /chat uses.
     knowledge_agent = build_fieldoracle_agent(
         model, get_vector_store(), k=settings.search_k, reranker=get_reranker(),
-        middleware=prompt_tracing(settings, "agrivibe-knowledge", KNOWLEDGE_PROMPT),
+        middleware=[*knowledge_guardrails(settings), *prompt_tracing(settings, "agrivibe-knowledge", KNOWLEDGE_PROMPT)],
     )
     advisory_agent = build_advisory_agent(
         model, [*advisory_guardrails(settings), *prompt_tracing(settings, "agrivibe-advisory", ADVISORY_PROMPT)]
