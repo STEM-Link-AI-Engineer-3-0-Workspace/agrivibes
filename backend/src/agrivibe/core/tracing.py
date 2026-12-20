@@ -11,7 +11,7 @@ from langfuse.api import NotFoundError
 from langfuse.langchain import CallbackHandler
 
 from agrivibe.config import Settings
-from agrivibe.core.guardrails import redact_phones, redact_nic
+from agrivibe.core.guardrails import redact_nic, redact_phones
 
 
 def create_langfuse(settings: Settings) -> Langfuse | None:
