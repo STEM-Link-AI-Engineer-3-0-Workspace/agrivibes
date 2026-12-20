@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr
     pinecone_api_key: SecretStr
 
-    chat_model: str = "openai:gpt-5.6-luna"
+    chat_model: str = "openai:gpt-6-luna"
     embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 1536
 
@@ -59,4 +59,4 @@ class Settings(BaseSettings):
     max_tool_calls: int = 10
 
     # Lesson 3: the LLM-as-judge used by evals/ and post-deployment evaluation. Pin it; change it on purpose.
-    judge_model: str = "openai:gpt-5.6-luna"
+    judge_model: str = "openai:gpt-6-luna"
